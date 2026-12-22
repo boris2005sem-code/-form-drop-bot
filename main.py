@@ -185,6 +185,7 @@ class Store:
                 CREATE TABLE IF NOT EXISTS purchases(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, nonce TEXT, state INTEGER, data TEXT, payment INTEGER, at INTEGER, UNIQUE(uid,nonce));
                 CREATE INDEX IF NOT EXISTS purchase_queue ON purchases(state,id);
                 CREATE TABLE IF NOT EXISTS receipts(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, ids TEXT, total INTEGER, note TEXT, kind TEXT, proof BLOB, decision INTEGER DEFAULT 0, at INTEGER);
+                CREATE TABLE IF NOT EXISTS tags(uid INTEGER PRIMARY KEY, username TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS inbox(id INTEGER PRIMARY KEY AUTOINCREMENT, dest INTEGER, msg TEXT, action TEXT, ref INTEGER, due INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS history(uid INTEGER, tag TEXT, status INTEGER, at INTEGER,
                     PRIMARY KEY(uid,tag,status));
@@ -236,6 +237,22 @@ class Store:
         ):
             return "admin"
         return "user"
+
+    def remember_tag(self, uid, name):
+        name = name if re.fullmatch(r"[a-zA-Z0-9_]{1,64}", name or "") else ""
+        with self.db(True) as c:
+            if name:
+                c.execute("DELETE FROM tags WHERE username=? COLLATE NOCASE AND uid<>?", (name,uid))
+                c.execute("INSERT OR REPLACE INTO tags VALUES(?,?)",(uid,name))
+            else:
+                c.execute("DELETE FROM tags WHERE uid=?", (uid,))
+
+    def usertag(self, uid, c=None):
+        if c is None:
+            with self.db() as conn:
+                return self.usertag(uid,conn)
+        row=c.execute("SELECT username FROM tags WHERE uid=?", (uid,)).fetchone()
+        return "@"+row[0] if row else f"Telegram ID {uid}"
 
     def role(self, uid):
         with self.db() as con:
@@ -497,7 +514,7 @@ class Store:
             message+="\nЧек отклонён. Проверьте сумму и приложите другой чек."
         if state!=1 or o.get("declined"):
             self.queue(c,uid,message)
-        detail=message+f"\nПокупатель · {uid}\n"+"\n".join(f"{l['title']} · {l['size']} × {l['qty']}" for l in o["lines"])
+        detail=message+f"\nПокупатель · {self.usertag(uid,c)}\n"+"\n".join(f"{l['title']} · {l['size']} × {l['qty']}" for l in o["lines"])
         if state in (1,6) and not o.get("declined"):
             self.queue(c,self.owner,detail[:3500],"ord",oid)
         meta=dict(c.execute("SELECT k,v FROM meta"))
@@ -764,7 +781,7 @@ class Bot:
             status="Оплачен" if o["paid"] else "Чек на проверке" if st==2 else "Чек отклонён" if o.get("declined") else "Не оплачен"
             lines="\n".join(f"• {l['title'][:70]} · {l['size']} × {l['qty']} • {price(l['unitPrice']*l['qty'])}" for l in o["lines"])
             info=(f"Заказ #{n} · {self.store.phases[st]}\n{price(o['amount'])} · {status}\n"
-                  f"Покупатель · {row['uid']}\n{time.strftime('%d.%m.%Y %H:%M',time.gmtime(row['at']+10800))} мск\n\n"
+                  f"Покупатель · {self.store.usertag(row['uid'])}\n{time.strftime('%d.%m.%Y %H:%M',time.gmtime(row['at']+10800))} мск\n\n"
                   f"{lines}\n\n{ o['carrier'] or 'Доставка' } · {o['barcode']}\n{o['notes']}")
             if o.get("returnInfo"):
                 ret=o["returnInfo"]
@@ -789,7 +806,7 @@ class Bot:
             raise Problem("Заявка уже обработана.",409)
         ids=json.loads(r["ids"])
         caption=(f"🧾 Оплата №{n} · {price(r['total'])}\nЗаказы "+", ".join(f"#{i}" for i in ids)+
-                 f"\nTelegram ID {r['uid']}\n\nСверьте поступление в банке. Фото само по себе не подтверждает оплату.\nКомментарий: {r['note'] or '—'}")
+                 f"\nПокупатель · {self.store.usertag(r['uid'])}\n\nСверьте поступление в банке. Фото само по себе не подтверждает оплату.\nКомментарий: {r['note'] or '—'}")
         if action=="review":
             decision=extra[0]
             question="Подтвердить зачисление" if decision=="yes" else "Отклонить чек"
@@ -871,7 +888,7 @@ class Bot:
         if cmd.startswith("/") or cb:
             self.steps.pop(uid, None)
         if cmd == "/id":
-            return await self.send(uid, f"Ваш Telegram ID\n{uid}")
+            return await self.send(uid, (f"@{sender['username']}\n" if sender.get("username") else "") + f"Ваш Telegram ID\n{uid}")
         if cmd in ("/help", "/start", "/shop"):
             if cmd == "/start":
                 name = str(sender.get("first_name") or "").strip()[:64]
@@ -1376,6 +1393,7 @@ def create_app(store, token):
     @routes.get("/api/me")
     async def profile(request):
         identity = verify(request)
+        store.remember_tag(identity["id"], identity["username"])
         return web.json_response({**identity, "role": store.role(identity["id"])})
 
     @routes.get("/api/admin/items")
@@ -1406,7 +1424,9 @@ def create_app(store, token):
 
     @routes.post("/api/orders")
     async def checkout(request):
-        uid = verify(request)["id"]
+        identity = verify(request)
+        uid = identity["id"]
+        store.remember_tag(uid, identity["username"])
         return web.json_response(store.checkout(uid, (await payload(request)).get("forms")))
 
     @routes.post("/api/orders/change")
@@ -1420,7 +1440,9 @@ def create_app(store, token):
 
     @routes.post("/api/receipt")
     async def receipt_upload(request):
-        uid = verify(request)["id"]
+        identity = verify(request)
+        uid = identity["id"]
+        store.remember_tag(uid, identity["username"])
         try:
             ids = json.loads(request.query["orders"])
             note = dict(parse_qsl("note="+request.headers.get("X-Receipt-Note",""))).get("note","")
@@ -1756,7 +1778,7 @@ function profile() {
       .join('')}
   </section>
   <div class="pair g16 finance">${btn('balance', 'Пополнить баланс', 'Plus', 'primary big')}${btn('transactions', 'Финансовые заявки', '', 'big')}</div>
-  <section class="panel"><h2>Данные аккаунта</h2>${userRow('Telegram ID', me.id || 'Откройте в Telegram')}${userRow('Тел. (Telegram)', 'Не подтверждён')}${userRow('Контактный телефон', 'Не указан')}
+  <section class="panel"><h2>Данные аккаунта</h2>${userRow('Telegram', me.username ? '@'+esc(me.username) : me.id ? 'ID '+me.id : 'Откройте в Telegram')}${userRow('Тел. (Telegram)', 'Не подтверждён')}${userRow('Контактный телефон', 'Не указан')}
     <div class="spread mt20"><p class="row">Режим работы ${ic('Info', 13)}</p><b class="flag sm">${buyModes[db.buy]}</b></div>
     ${seg('buy', [ic('Shield', 13) + 'Без выкупа', ic('CreditCard', 13) + 'С выкупом'], db.buy, 'mt10 trade')}
     <p class="xs dim mt10">${db.buy ? 'Лимит выключен: работа с выкупом, оплата каждого заказа с баланса.' : 'Режим без выкупа. В демо лимит не применяется.'}</p>
@@ -2147,7 +2169,7 @@ function accessPanel() {
   <p>Сотрудник сможет добавлять, редактировать скрывать и удалять товары. Только владелец управляет доступами.</p>
   <label>Telegram ID сотрудника${field('grant-id', 'Числовой ID из /id', '', 'inputmode="numeric" maxlength="16"')}</label>
   ${btn('grant', 'Выдать доступ', 'Plus', 'primary')}
-  <div class="well spread"><b>Вы · ${me.id}</b><span class="green sm">Владелец</span></div>
+  <div class="well spread"><b>Вы · ${me.username?'@'+esc(me.username):'ID '+me.id}</b><span class="green sm">Владелец</span></div>
   ${adminIds.map((id) => `<div class="spread"><b>#${id}</b>${btn('revoke', 'Снять доступ', 'X', 'sm red', id)}</div>`).join('') || '<p class="sm">Других администраторов пока нет</p>'}</section>`;
 }
 function adminList() {
@@ -3444,7 +3466,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   'Возвращен на склад',
   'Отменён',
 ];
-const mockNotice = 'Заявки поступают в магазин. В подключённый чат магазина передаются Telegram ID, состав, сумма, служба и статус.';
+const mockNotice = 'Заявки поступают в магазин. В подключённый чат магазина передаются ник или Telegram ID, состав, сумма, служба и статус.';
 const listState = { orders: { q: '', idx: 0 }, returns: { q: '', idx: 0, limit: 50, sort: 0 } };
 const today = (offset = 0, t = Date.now()) =>
   new Date(t + db.zone * 3600000 + offset * 86400000).toISOString().slice(0, 10);
