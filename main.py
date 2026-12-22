@@ -9,7 +9,8 @@
 
 Панель /admin. Владелец может выдать роль через /addadmin ID
 и отозвать её через /deladmin ID. Сотрудник узнает свой ID через /id.
-Покупки и возвраты демонстрационные, без приёма платежей и списаний.
+Заявки и чеки сохраняются на сервере. Оплату вручную проверяет владелец.
+Автоматического списания денег и резерва товара нет.
 
 Для удобства на iPhone код объединён в один модуль. Внизу идут каталог,
 исходники Mini App, лицензии и изображения. Временная папка содержит
@@ -181,6 +182,10 @@ class Store:
         with self.db() as con:
             con.executescript("""
                 PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS purchases(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, nonce TEXT, state INTEGER, data TEXT, payment INTEGER, at INTEGER, UNIQUE(uid,nonce));
+                CREATE INDEX IF NOT EXISTS purchase_queue ON purchases(state,id);
+                CREATE TABLE IF NOT EXISTS receipts(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, ids TEXT, total INTEGER, note TEXT, kind TEXT, proof BLOB, decision INTEGER DEFAULT 0, at INTEGER);
+                CREATE TABLE IF NOT EXISTS inbox(id INTEGER PRIMARY KEY AUTOINCREMENT, dest INTEGER, msg TEXT, action TEXT, ref INTEGER, due INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS history(uid INTEGER, tag TEXT, status INTEGER, at INTEGER,
                     PRIMARY KEY(uid,tag,status));
                 CREATE INDEX IF NOT EXISTS event_time ON history(at);
@@ -469,6 +474,150 @@ class Store:
         with self.db(write=True) as con:
             con.execute("DELETE FROM notices WHERE id=?", (mid,))
 
+    phases = ["Все", "Ожидает оплаты", "Чек на проверке", "В сборке", "В доставке",
+              "Доставлен", "Запрошен возврат", "Возвращён", "Отменён"]
+    def purchase(self, row):
+        return dict(json.loads(row["data"]), id=row["id"], status=row["state"],
+                    time=row["at"]*1000, nonce=row["nonce"], remote=True, payment=row["payment"])
+
+    def my_orders(self, uid):
+        with self.db() as c:
+            return [self.purchase(r) for r in c.execute("SELECT * FROM purchases WHERE uid=? ORDER BY id DESC",(uid,))]
+
+    def queue(self,c,dest,msg,action="",ref=0):
+        if dest:
+            c.execute("INSERT INTO inbox(dest,msg,action,ref) VALUES(?,?,?,?)",(dest,msg,action,ref))
+
+    def announce(self,c,row,actor):
+        o=self.purchase(row)
+        oid,uid,state=row["id"],row["uid"],row["state"]
+        self._event(c,actor,"order:"+str(state),oid)
+        message=f"Заказ #{oid} · {self.phases[state]}\n{o['amount']:,} ₽".replace(","," ")
+        if o.get("declined") and state==1:
+            message+="\nЧек отклонён. Проверьте сумму и приложите другой чек."
+        if state!=1 or o.get("declined"):
+            self.queue(c,uid,message)
+        detail=message+f"\nПокупатель · {uid}\n"+"\n".join(f"{l['title']} · {l['size']} × {l['qty']}" for l in o["lines"])
+        if state in (1,6) and not o.get("declined"):
+            self.queue(c,self.owner,detail[:3500],"ord",oid)
+        meta=dict(c.execute("SELECT k,v FROM meta"))
+        if meta.get("group_id") and meta.get("group_owner")==self.owner:
+            c.execute("INSERT INTO notices(body) VALUES(?)",((detail.split("\nЧек отклонён")[0] if o.get("declined") else detail)[:3500],))
+
+    def checkout(self,uid,forms):
+        if not isinstance(forms,list) or not 1<=len(forms)<=20:
+            raise Problem("За раз можно оформить от 1 до 20 заказов.")
+        now=int(time.time())
+        with self.db(write=True) as c:
+            taken={}
+            for f in forms:
+                if not isinstance(f,dict) or not re.fullmatch(r"[a-f0-9-]{36}",str(f.get("nonce"))):
+                    raise Problem("Откройте заказ заново.")
+                if c.execute("SELECT 1 FROM purchases WHERE uid=? AND nonce=?",(uid,f["nonce"])).fetchone():
+                    continue
+                if c.execute("SELECT count(*) FROM purchases WHERE uid=? AND at>?",(uid,now-300)).fetchone()[0]>=30:
+                    raise Problem("Слишком много заказов. Повторите позже.",429)
+                lines=f.get("lines")
+                if not isinstance(lines,list) or not 1<=len(lines)<=20:
+                    raise Problem("От 1 до 20 позиций на заказ.")
+                data={"lines":[],"barcode":text(f.get("barcode"),80,True),"notes":text(f.get("notes",""),500),
+                      "carrier":text(f.get("carrier",""),32),"paid":False,"discount":False}
+                amount=0
+                for l in lines:
+                    if not isinstance(l,dict):
+                        raise Problem("Проверьте товар.")
+                    pid=integer(l.get("pid"),"Товар",1,2147483647)
+                    qty=integer(l.get("qty"),"Количество",1,999)
+                    size=text(l.get("size"),16,True)
+                    row=c.execute("SELECT * FROM items WHERE visible=1 AND id=?",(pid,)).fetchone()
+                    if not row:
+                        raise Problem("Товар снят с продажи.",409)
+                    item=self.item(row)
+                    taken[pid,size]=taken.get((pid,size),0)+qty
+                    if taken[pid,size]>item["stock"].get(size,0):
+                        raise Problem("Недостаточно товара. Обновите заказ.",409)
+                    amount+=qty*item["price"]
+                    data["lines"].append(dict(pid=pid,size=size,qty=qty,title=item["name"],unitPrice=item["price"]))
+                if f.get("discount"):
+                    if text(f.get("promo"),32).upper()!="ЛЕТО20":
+                        raise Problem("Промокод недействителен.")
+                    data.update(discount=True,discountPercent=20)
+                    amount=(amount*80+50)//100
+                if f.get("expected")!=amount:
+                    raise Problem("Сумма изменилась. Проверьте цены.",409)
+                data["amount"]=amount
+                oid=c.execute("SELECT max(100000,coalesce(max(id),0))+1 FROM purchases").fetchone()[0]
+                c.execute("INSERT INTO purchases VALUES(?,?,?,1,?,NULL,?)",(oid,uid,f["nonce"],json.dumps(data),now))
+                self.announce(c,c.execute("SELECT * FROM purchases WHERE id=?",(oid,)).fetchone(),uid)
+        return self.my_orders(uid)
+
+    def proof(self,uid,ids,note,raw):
+        if not self.owner:
+            raise Problem("Приём чеков не настроен.")
+        if not isinstance(ids,list) or not 1<=len(ids)<=20 or any(type(i)!=int or not 1<=i<=2147483647 for i in ids) or len(set(ids))!=len(ids):
+            raise Problem("Выберите от 1 до 20 разных заказов.")
+        note=text(note,300)
+        if not raw or len(raw)>MAX_BYTES:
+            raise Problem("Выберите фото или PDF до 10 МБ.")
+        if raw.startswith(b"%PDF-") and b"%%EOF" in raw[-1024:]:
+            kind="pdf"
+        else:
+            raw=encode_photo(raw)
+            kind="jpg"
+        now=int(time.time())
+        with self.db(write=True) as c:
+            rows=[c.execute("SELECT * FROM purchases WHERE id=? AND uid=? AND state=1",(i,uid)).fetchone() for i in ids]
+            if not all(rows):
+                raise Problem("Проверьте статус заказов. Чек повторно не отправлен.",409)
+            if c.execute("SELECT count(*) FROM receipts WHERE uid=? AND at>?",(uid,now-3600)).fetchone()[0]>=15:
+                raise Problem("Лимит загрузки чеков. Попробуйте позже.",429)
+            total=sum(self.purchase(r)["amount"] for r in rows)
+            rid=c.execute("INSERT INTO receipts(uid,ids,total,note,kind,proof,at) VALUES(?,?,?,?,?,?,?)",
+                          (uid,json.dumps(ids),total,note,kind,raw,now)).lastrowid
+            for oid in ids:
+                c.execute("UPDATE purchases SET state=2,payment=? WHERE id=?",(rid,oid))
+                self.announce(c,c.execute("SELECT * FROM purchases WHERE id=?",(oid,)).fetchone(),uid)
+            self.queue(c,self.owner,"Чек на проверке","bill",rid)
+        return self.my_orders(uid)
+
+    def decide(self,uid,rid,approved):
+        with self.db(write=True) as c:
+            self.require(c,uid,owner=True)
+            receipt=c.execute("SELECT ids FROM receipts WHERE id=? AND decision=0",(rid,)).fetchone()
+            if not receipt:
+                raise Problem("Эта заявка уже обработана.",409)
+            for oid in json.loads(receipt["ids"]):
+                row=c.execute("SELECT * FROM purchases WHERE id=? AND payment=? AND state=2",(oid,rid)).fetchone()
+                if not row:
+                    raise Problem("Статус изменился.",409)
+                data=json.loads(row["data"])
+                data.update(paid=approved,declined=not approved)
+                c.execute("UPDATE purchases SET state=?,data=? WHERE id=?",(3 if approved else 1,json.dumps(data),oid))
+                self.announce(c,c.execute("SELECT * FROM purchases WHERE id=?",(oid,)).fetchone(),uid)
+            c.execute("UPDATE receipts SET decision=?,proof=NULL,note='' WHERE id=?",(1 if approved else 2,rid))
+            c.execute("DELETE FROM inbox WHERE action='bill' AND ref=?",(rid,))
+            self._event(c,uid,"accept" if approved else "reject",rid)
+
+    def move(self,uid,oid,target,customer=False,details=None):
+        with self.db(write=True) as c:
+            row=c.execute("SELECT * FROM purchases WHERE id=?",(oid,)).fetchone()
+            if not row or (customer and row["uid"]!=uid):
+                raise Problem("Заказ не найден.",404)
+            if not customer:
+                self.require(c,uid)
+            transitions={1:[8],5:[6]} if customer else {1:[8],3:[4],4:[5],6:[7]}
+            if target not in transitions.get(row["state"],[]):
+                raise Problem("Переход недоступен. Обновите заказ.",409)
+            obj=json.loads(row["data"])
+            if target==6:
+                obj["returnInfo"]={k:text(details.get(k,""),limit) for k,limit in
+                                   (("reason",120),("track",80),("until",10),("carrier",32),("notes",800))}
+                if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}",obj["returnInfo"]["until"]):
+                    raise Problem("Укажите дату хранения.")
+                obj["returnInfo"]["time"]=int(time.time()*1000)
+            c.execute("UPDATE purchases SET state=?,data=? WHERE id=?",(target,json.dumps(obj),oid))
+            self.announce(c,c.execute("SELECT * FROM purchases WHERE id=?",(oid,)).fetchone(),uid)
+
 
 # Чаты Telegram
 class BotAPIError(Exception):
@@ -489,10 +638,12 @@ class API:
                 form.add_field(
                     key,
                     json.dumps(value, ensure_ascii=False)
-                    if isinstance(value, dict)
+                    if isinstance(value, (dict, bool))
                     else str(value),
                 )
-            if isinstance(photo, bytes):
+            if method == "sendDocument":
+                form.add_field("document", photo, filename="receipt.pdf", content_type="application/pdf")
+            elif isinstance(photo, bytes):
                 form.add_field("photo", photo, filename="product.jpg", content_type="image/jpeg")
             else:
                 form.add_field("photo", photo.read_bytes(), filename=photo.name)
@@ -569,6 +720,111 @@ class Bot:
                 if exc.code != 400:
                     raise
         return await self.api.call("sendMessage", text=message, **data)
+
+    async def office(self,uid,data):
+        action,num,*extra=data.split(":")
+        n=int(num)
+        owner=uid==self.store.owner
+        home=[key("‹ Панель","home")]
+        if action=="listq":
+            offset=int(extra[0])
+            labels=self.store.phases+["Проверка","Оплачены","Отклонены"]
+            where={0:"1",9:"state=2",10:"state BETWEEN 3 AND 7",11:"state=1 AND json_extract(data,'$.declined')=1"}.get(n,"state="+str(n))
+            with self.store.db() as c:
+                self.store.require(c,uid)
+                results=c.execute("SELECT * FROM purchases WHERE "+where+" ORDER BY id DESC LIMIT 9 OFFSET ?",(offset,)).fetchall()
+            filters=[9,1,10,11] if n>=9 else [0,1,2,3,4,5,6,7,8]
+            tabs=[key(("• " if i==n else "")+("Без оплаты" if i==1 else labels[i]),f"listq:{i}:0") for i in filters]
+            rows=[tabs[i:i+2] for i in range(0,len(tabs),2)]
+            for r in results[:8]:
+                o=self.store.purchase(r)
+                rows.append([key(f"#{o['id']} · {price(o['amount'])} · {labels[o['status']]}",f"ord:{o['id']}")])
+            pages=[]
+            if offset:
+                pages.append(key("← Назад",f"listq:{n}:{max(0,offset-8)}"))
+            if len(results)>8:
+                pages.append(key("Далее →",f"listq:{n}:{offset+8}"))
+            if pages:
+                rows.append(pages)
+            rows.append([*home,key("Обновить",data)])
+            return await self.send(uid,labels[n]+(f" · страница {offset//8+1}" if results else "\nЗдесь пока нет заявок."),rows)
+        if action=="stop":
+            return await self.send(uid,f"Отменить заказ #{n}?",[[key("Да, отменить",f"next:{n}:8"),key("Назад",f"ord:{n}")]])
+        if action=="next":
+            self.store.move(uid,n,int(extra[0]))
+            action="ord"
+        if action=="ord":
+            with self.store.db() as c:
+                self.store.require(c,uid)
+                row=c.execute("SELECT * FROM purchases WHERE id=?",(n,)).fetchone()
+            if not row:
+                raise Problem("Заказ не найден.")
+            o=self.store.purchase(row)
+            st=o["status"]
+            status="Оплачен" if o["paid"] else "Чек на проверке" if st==2 else "Чек отклонён" if o.get("declined") else "Не оплачен"
+            lines="\n".join(f"• {l['title'][:70]} · {l['size']} × {l['qty']} • {price(l['unitPrice']*l['qty'])}" for l in o["lines"])
+            info=(f"Заказ #{n} · {self.store.phases[st]}\n{price(o['amount'])} · {status}\n"
+                  f"Покупатель · {row['uid']}\n{time.strftime('%d.%m.%Y %H:%M',time.gmtime(row['at']+10800))} мск\n\n"
+                  f"{lines}\n\n{ o['carrier'] or 'Доставка' } · {o['barcode']}\n{o['notes']}")
+            if o.get("returnInfo"):
+                ret=o["returnInfo"]
+                info+=f"\nВозврат · {ret['reason']} · {ret['track']}\n{ret['notes']}"
+            rows=[]
+            if st==2 and owner:
+                rows.append([key("🧾 Проверить чек",f"bill:{o['payment']}")])
+            if st==1:
+                rows.append([key("Отменить заказ",f"stop:{n}")])
+            if st in (3,4,6):
+                rows.append([key({3:"🚚 Передан в доставку",4:"✓ Доставлен",6:"✓ Возврат принят"}[st],f"next:{n}:{st+1}")])
+            rows.append([key("‹ Заказы","listq:0:0"),*home])
+            return await self.send(uid,info[:3900],rows)
+        if not owner:
+            raise Problem("Чеки доступны только владельцу.",403)
+        if action=="pay":
+            self.store.decide(uid,n,extra[0]=="yes")
+            return await self.send(uid,"✅ Оплата подтверждена. Заказ передан в сборку." if extra[0]=="yes" else "Чек отклонён. Покупатель может отправить новый.",[[key("К оплатам","listq:9:0"),*home]])
+        with self.store.db() as c:
+            r=c.execute("SELECT * FROM receipts WHERE id=? AND decision=0",(n,)).fetchone()
+        if not r:
+            raise Problem("Заявка уже обработана.",409)
+        ids=json.loads(r["ids"])
+        caption=(f"🧾 Оплата №{n} · {price(r['total'])}\nЗаказы "+", ".join(f"#{i}" for i in ids)+
+                 f"\nTelegram ID {r['uid']}\n\nСверьте поступление в банке. Фото само по себе не подтверждает оплату.\nКомментарий: {r['note'] or '—'}")
+        if action=="review":
+            decision=extra[0]
+            question="Подтвердить зачисление" if decision=="yes" else "Отклонить чек"
+            return await self.send(uid,f"{question} на {price(r['total'])} для всех заказов ({len(ids)})?",
+                                   [[key("Да",f"pay:{n}:{decision}"),key("Назад",f"bill:{n}")]])
+        rows=[[key("✅ Подтвердить",f"review:{n}:yes"),key("❌ Отклонить",f"review:{n}:no")]]
+        rows.extend([[key(f"Заказ #{i}",f"ord:{i}") for i in ids[j:j+3]] for j in range(0,len(ids),3)])
+        rows.append([key("К оплатам","listq:9:0"),*home])
+        payload=dict(chat_id=uid,photo=r["proof"],caption=caption,protect_content=True,reply_markup={"inline_keyboard":rows})
+        return await self.api.call("sendDocument" if r["kind"]=="pdf" else "sendPhoto",**payload)
+
+    async def dispatch_notice(self):
+        with self.store.db() as c:
+            event=c.execute("SELECT * FROM inbox WHERE due<=? ORDER BY id LIMIT 1",(int(time.time()),)).fetchone()
+        if not event:
+            return
+        dest,action,ref=event["dest"],event["action"],event["ref"]
+        try:
+            if action=="bill" and dest==self.store.owner:
+                await self.office(dest,f"bill:{ref}")
+            elif action=="ord" and dest==self.store.owner:
+                await self.send(dest,event["msg"],[[key("Открыть заказ",f"ord:{ref}")]])
+            elif not action:
+                await self.send(dest,event["msg"])
+        except Problem:
+            pass
+        except Exception as err:
+            if event["attempts"]<5 and getattr(err,"code",0)!=403:
+                with self.store.db(write=True) as c:
+                    c.execute("UPDATE inbox SET attempts=attempts+1,due=? WHERE id=?",
+                              (int(time.time())+max(5*2**event["attempts"],getattr(err,"retry",0)),event["id"]))
+                return
+            print("Не удалось доставить уведомление",event["id"],flush=True)
+        with self.store.db(write=True) as c:
+            c.execute("DELETE FROM inbox WHERE id=?",(event["id"],))
 
     async def handle(self, update):
         cb = update.get("callback_query")
@@ -661,10 +917,19 @@ class Bot:
             return
         if cmd == "/cancel":
             return await self.send(uid, "Ввод отменён.", [[key("К панели", "home")]])
+        if data.startswith(("listq:", "ord:", "bill:", "pay:", "review:", "next:", "stop:")):
+            return await self.office(uid,data)
         if cmd == "/admin" or data == "home":
-            rows = []
+            with self.store.db() as c:
+                counts = dict(c.execute("SELECT state,count(*) FROM purchases GROUP BY state"))
+                checks = c.execute("SELECT count(*) FROM receipts WHERE decision=0").fetchone()[0]
+            rows = [[key(f"🛒 Заказы · {sum(counts.values())}", "listq:0:0"),
+                     key(f"💳 Оплаты · {checks}", "listq:9:0")],
+                    [key(f"⏳ Без оплаты · {counts.get(1,0)}","listq:1:0"),
+                     key(f"📦 В сборке · {counts.get(3,0)}","listq:3:0")],
+                    [key("🚚 В доставке","listq:4:0"),key("↩️ Возвраты","listq:6:0")]]
             if self.url:
-                rows.append([app_button("⚙️ Открыть админ-панель", self.url + "?admin=1")])
+                rows.append([app_button("🖥 Редактор витрины", self.url + "?admin=1")])
             rows += [[key("➕ Добавить товар", "new")], [key("📦 Товары и остатки", "editlist:0")]]
             if role == "owner":
                 rows.append([key("👥 Администраторы", "admins")])
@@ -1008,8 +1273,9 @@ async def poll_telegram(store, url, token):
         bot = Bot(store, url, API(token, session))
         async def deliver():
             while True:
-                await asyncio.sleep(3.2)
+                await asyncio.sleep(1.2)
                 try:
+                    await bot.dispatch_notice()
                     pending = store.pending()
                     if pending:
                         group, mid, content = pending
@@ -1134,10 +1400,34 @@ def create_app(store, token):
         store.delete(uid, int(request.match_info["pid"]), (await payload(request)).get("rev"))
         return web.json_response({"ok": True})
 
-    @routes.post("/api/order-event")
-    async def order_event(request):
+    @routes.get("/api/orders")
+    async def purchases(request):
+        return web.json_response(store.my_orders(verify(request)["id"]))
+
+    @routes.post("/api/orders")
+    async def checkout(request):
         uid = verify(request)["id"]
-        return web.json_response({"queued": store.event(uid, await payload(request))})
+        return web.json_response(store.checkout(uid, (await payload(request)).get("forms")))
+
+    @routes.post("/api/orders/change")
+    async def customer_change(request):
+        uid = verify(request)["id"]
+        data = await payload(request)
+        if type(data.get("id")) != int or not 0 < data["id"] < 2**31 or data.get("status") not in (6,8):
+            raise Problem("Проверьте заказ.")
+        store.move(uid, data["id"], data["status"], True, data)
+        return web.json_response(store.my_orders(uid))
+
+    @routes.post("/api/receipt")
+    async def receipt_upload(request):
+        uid = verify(request)["id"]
+        try:
+            ids = json.loads(request.query["orders"])
+            note = dict(parse_qsl("note="+request.headers.get("X-Receipt-Note",""))).get("note","")
+        except (ValueError, KeyError):
+            raise Problem("Проверьте список заказов.")
+        async with image_lock:
+            return web.json_response(await asyncio.to_thread(store.proof,uid,ids,note,await request.read()))
 
     @routes.post("/api/admin/photos")
     async def upload(request):
@@ -1785,6 +2075,12 @@ async function boot() {
       }
     loadPersonal(me.id);
     await syncCatalog(false);
+    if(me.id){
+      await syncOrders().catch(()=>notify('Не удалось обновить заказы'));
+      const refreshOrders=()=>{if(!document.hidden&&!dlg.open)syncOrders(true).catch(()=>{})};
+      setInterval(refreshOrders,15000);
+      document.addEventListener('visibilitychange',refreshOrders);
+    }
     document.title = shop.title + ' · Магазин';
     const deep =
       location.hash.match(/^#product-(\d+)$/)?.[1] ||
@@ -2281,6 +2577,7 @@ function closeModal() {
   if (!dlg.open) return;
   if (typeof freePhotos === 'function') freePhotos();
   document.body.append($('#toast'));
+  clearProof();
   dlg.close();
   dlg.innerHTML = '';
   syncBack();
@@ -3138,7 +3435,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 # orders.js
 (WEB / "orders.js").write_bytes(r"""const orderStates = [
   'Все',
-  'Новый',
+  'Ожидает оплаты',
   'Ожидает подтверждения оплаты',
   'В сборке',
   'В доставке',
@@ -3147,7 +3444,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   'Возвращен на склад',
   'Отменён',
 ];
-const mockNotice = 'Демоверсия. Используйте вымышленные данные. Заказы хранятся на устройстве. В подключённый чат магазина передаются Telegram ID, состав, сумма, служба и статус.';
+const mockNotice = 'Заявки поступают в магазин. В подключённый чат магазина передаются Telegram ID, состав, сумма, служба и статус.';
 const listState = { orders: { q: '', idx: 0 }, returns: { q: '', idx: 0, limit: 50, sort: 0 } };
 const today = (offset = 0, t = Date.now()) =>
   new Date(t + db.zone * 3600000 + offset * 86400000).toISOString().slice(0, 10);
@@ -3228,18 +3525,124 @@ function refreshProvider(ret=false){
 changes.provider=()=>refreshProvider();
 changes['return-provider']=()=>refreshProvider(true);
 inputs['track-input']=()=>refreshProvider(true);
-function reportOrder(o,ret=null){
-  if(!tg?.initData || !me.id) return;
-  o.eventKey ||= crypto.randomUUID();
-  const body={id:o.id,key:o.eventKey,status:o.status,total:totalOrder(o),carrier:shipping(ret?.track?ret:o)[0],
-    lines:o.lines.map(({pid,size,qty})=>({pid,size,qty}))};
-  request('/api/order-event','POST',body).catch(()=>notify('Заказ на устройстве. Уведомление магазину не отправлено.'));
+let orderRequest=0, orderBusy=false, fileURL='', proofFile=null;
+function applyOrders(list){
+  const local=db.orders.filter(o=>!o.remote && o.id<100000);
+  for(const o of list){
+    const old=orderById(o.id);
+    if(old?.remote){
+      for(const field of ['fee','sale','extra','market'])o[field]=old[field];
+      if(old.status!==o.status) addAlert('Заказ #'+o.id+' · '+paymentStatus(o),o.id);
+    }
+    if(o.returnInfo){
+      const ret=db.returns.find(r=>r.id===o.id);
+      if(!ret)db.returns.unshift({...o.returnInfo,id:o.id,status:o.status===7?2:1,photoCount:0,code:''});
+      else ret.status=o.status===7?2:1;
+    }
+  }
+  db.orders=[...list,...local];
+  for(const id of markedOrders)if(orderById(id)?.status!==1)markedOrders.delete(id);
+  db.alerts=db.alerts.filter(a=>!a.unpaid);
+  save();
 }
+function paymentStatus(o){
+  if(!o.remote)return 'Архив · демо';
+  if(o.status===8)return 'Отменён';
+  if(o.paid)return 'Оплачен';
+  if(o.status===2)return 'На проверке';
+  return o.declined?'Чек отклонён':'Не оплачен';
+}
+async function syncOrders(redraw=false){
+  if(!me.id||orderBusy)return;
+  const seq=++orderRequest;
+  const list=await request('/api/orders');
+  if(seq!==orderRequest||orderBusy)return;
+  const diff=list.length!==db.orders.filter(o=>o.remote).length||list.some(o=>orderById(o.id)?.status!==o.status);
+  if(diff)applyOrders(list);
+  if(redraw&&diff&&!dlg.open&&['orders','returns','alerts','profile'].includes(state.tab))render();
+}
+async function submitOrders(forms){
+  if(!me.id)throw Error('Для заказа откройте магазин через /start в Telegram.');
+  const batch=forms.map(o=>{
+    o.nonce ||= crypto.randomUUID();
+    return {nonce:o.nonce,barcode:o.barcode,notes:o.notes||'',carrier:o.carrier||'',discount:o.discount,
+      promo:o.promo,expected:totalOrder(o),lines:o.lines.map(({pid,size,qty})=>({pid,size,qty}))};
+  });
+  const list=await request('/api/orders','POST',{forms:batch});
+  for(const o of list){
+    const src=forms.find(x=>x.nonce===o.nonce);
+    if(src)for(const k of ['fee','sale','extra','market'])o[k]=src[k];
+  }
+  applyOrders(list);
+  return list.find(x=>x.nonce===forms[0].nonce).id;
+}
+function guarded(fn){
+  return async (value,button)=>{
+    if(orderBusy)return;
+    orderBusy=true;orderRequest++;
+    if(button)button.disabled=true;
+    try{await fn(value,button)}
+    catch(e){notify(e.message||'Не удалось сохранить. Обновите список.')}
+    finally{orderBusy=false;if(button)button.disabled=false}
+  };
+}
+function clearProof(){
+  if(fileURL)URL.revokeObjectURL(fileURL);
+  fileURL='';proofFile=null;
+}
+function proofPanel(){
+  clearProof();
+  return `<section class="receipt-box stack g12">
+    <div class="spread"><h3>Подтверждение оплаты</h3><span class="sm muted">до 10 МБ</span></div>
+    <input type="file" id="receipt-photo" accept="image/jpeg,image/png,image/webp" hidden>
+    <input type="file" id="receipt-pdf" accept="application/pdf" hidden>
+    <div class="receipt-preview" id="receipt-preview" aria-live="polite"></div>
+    <div class="pair g8">
+      ${btn('pick-proof','Фото чека','Camera','proof-pick','photo')}
+      ${btn('pick-proof','PDF','FileText','proof-pick','pdf')}
+    </div>
+    <p class="sm">Прикрепите чек после перевода. Его увидит владелец магазина в личном чате Telegram. Скройте лишние личные данные.</p>
+    <label>Комментарий <span class="muted">· необязательно</span>${field('receipt-note','Например, время перевода','','maxlength="300"')}</label>
+    ${btn('send-proof','Отправить на проверку','Send','primary big full','','id="proof-submit" disabled')}
+    <small class="muted">Кнопка отправляет файл. Деньги не списываются.</small>
+  </section>`;
+}
+actions['pick-proof']=v=>$('#receipt-'+v).click();
+actions['remove-proof']=()=>{
+  clearProof();
+  $('#receipt-preview').innerHTML='';
+  $('#proof-submit').disabled=true;
+};
+changes['receipt-photo']=changes['receipt-pdf']=el=>{
+  const f=el.files[0];el.value='';
+  if(!f)return;
+  if(!f.size||f.size>10485760||!/^(image\/(jpeg|png|webp)|application\/pdf)$/.test(f.type))return notify('Выберите JPG, PNG, WebP или PDF до 10 МБ');
+  clearProof();proofFile=f;
+  const pdf=f.type==='application/pdf';
+  if(!pdf)fileURL=URL.createObjectURL(f);
+  $('#receipt-preview').innerHTML=`${pdf?ic('FileText',30,'accent'):`<img src="${fileURL}" alt="Предпросмотр чека">`}
+  <div class="grow"><b>${esc(f.name)}</b><p class="sm green">Готово · ${Math.ceil(f.size/1024)} КБ</p></div>${tool('remove-proof','Trash2','Убрать файл',0,19,'btn red')}`;
+  $('#proof-submit').disabled=false;
+};
+actions['send-proof']=guarded(async(_,b)=>{
+  if(!proofFile||!payList.length)return;
+  const label=b.innerHTML;
+  b.textContent='Отправляем чек…';
+  try{
+    const response=await fetch('/api/receipt?orders='+encodeURIComponent(JSON.stringify(payList.map(o=>o.id))),{
+      method:'POST',redirect:'error',headers:{'X-Telegram-Init-Data':tg.initData,'X-Receipt-Note':encodeURIComponent($('#receipt-note').value)},body:proofFile});
+    const result=await response.json();
+    if(!response.ok)throw Error(result.error||'Не удалось загрузить чек');
+    applyOrders(result);markedOrders.clear();
+    if(b.isConnected)closeModal();
+    render();notify('Чек отправлен на проверку');
+  }finally{b.innerHTML=label;}
+});
 const markedOrders=new Set();
 function orderRows(){
   const orders=results('orders');
   if(!orders.length) return empty('ShoppingCart','Заказов нет');
-  const eligible=orders.filter(o=>o.status===1), chosen=eligible.filter(o=>markedOrders.has(o.id));
+  const eligible=orders.filter(o=>o.remote&&o.status===1), chosen=eligible.filter(o=>markedOrders.has(o.id));
   const all=chosen.length===eligible.length;
   const toolbar=eligible.length?`<div class="box spread batch">
     ${btn('mark-all',all?'Снять выбор':'Выбрать все ('+eligible.length+')',all?'Check':'','sm flat',all?'0':'1')}
@@ -3247,50 +3650,43 @@ function orderRows(){
   return toolbar+orders.map(o=>{
     const yes=chosen.includes(o);
     return `<article class="order-card stack g12 ${yes?'picked':''}">
-    <div class="spread">${o.status===1?`<button class="pick-box" role="checkbox" aria-label="Выбрать заказ ${o.id}" aria-checked="${yes}" data-act="mark-order" data-v="${o.id}">${yes?ic('Check'):''}</button>`:''}
+    <div class="spread">${o.remote&&o.status===1?`<button class="pick-box" role="checkbox" aria-label="Выбрать заказ ${o.id}" aria-checked="${yes}" data-act="mark-order" data-v="${o.id}">${yes?ic('Check'):''}</button>`:''}
     ${btn('copy-id','#'+o.id,'Copy','sm',o.id)}
-    <small class="status-tag">${o.status===1?'Ожидает выкупа (не собирается)':orderStates[o.status]}</small></div>
+    <small class="status-tag">${o.remote&&o.status===1?'Ожидает оплаты':orderStates[o.status]}</small></div>
     <button class="stack g12 full left" data-act="order-card" data-v="${o.id}">
     <span class="spread full"><span class="muted">Сумма</span><strong>${money(totalOrder(o))}</strong></span>
     ${o.lines.map(l=>`<span class="row full">${product(l.pid)?`<img width="40" height="40" style="border-radius:8px;object-fit:cover" alt="" src="${esc(cover(product(l.pid)))}">`:''}<span class="grow ellipsis">${esc(l.title||product(l.pid)?.name||'Товар')}</span><small>${esc(l.size)} × ${l.qty}</small></span>`).join('')}
-    <span class="spread full"><span class="muted">Оплата</span><b class="red">Не оплачен</b></span>
+    <span class="spread full"><span class="muted">Оплата</span><b class="${o.paid?'green':o.status===2?'accent':'red'}">${paymentStatus(o)}</b></span>
     <span class="spread full"><span class="muted">Доставка</span><span>${shippingLabel(o)}</span></span></button>
     <div class="spread"><small>${ruDate(o.time)}</small>${btn('copy-track','ШК: '+esc(o.barcode),'Copy','sm track-code',o.id)}</div>
     </article>`;
   }).join('')+(chosen.length?`<div class="batch box stack g8 batch-bar"><b>Выбрано: ${chosen.length} · ${money(chosen.reduce((t,o)=>t+totalOrder(o),0))} к оплате</b>
-  ${btn('copy-ids','Копировать номера','Copy')}${btn('batch-pay','Оплатить ('+chosen.length+')','CreditCard','primary')}</div>`:'');
+  ${btn('copy-ids','Копировать номера','Copy')}${btn('batch-pay','Прикрепить чек ('+chosen.length+')','CreditCard','primary')}</div>`:'');
 }
-function selectedOrders(){return results('orders').filter(o=>o.status===1&&markedOrders.has(o.id))}
-actions['mark-all']=v=>{for(const o of results('orders')) if(o.status===1) v==='1'?markedOrders.add(o.id):markedOrders.delete(o.id);render()};
+function selectedOrders(){return results('orders').filter(o=>o.remote&&o.status===1&&markedOrders.has(o.id))}
+actions['mark-all']=v=>{for(const o of results('orders')) if(o.remote&&o.status===1) v==='1'?markedOrders.add(o.id):markedOrders.delete(o.id);render()};
 actions['mark-order']=v=>{markedOrders.has(+v)?markedOrders.delete(+v):markedOrders.add(+v);render()};
 actions['copy-track']=v=>copyText(orderById(v).barcode);
 actions['copy-id']=v=>copyText(String(v));
 actions['copy-ids']=()=>copyText(selectedOrders().map(o=>o.id).join('\n'));
-actions['batch-pay']=()=>demoPayment(selectedOrders());
-actions['single-pay']=v=>demoPayment([orderById(v)]);
+actions['batch-pay']=()=>paymentDialog(selectedOrders());
+actions['single-pay']=v=>paymentDialog([orderById(v)]);
 let payList=[];
-function demoPayment(orders, mode=0){
-  payList=orders;
+function paymentDialog(orders, mode=0){
+  clearProof();payList=orders;
   const total=money(orders.reduce((t,o)=>t+totalOrder(o),0));
-  modal('Оплата заказа', ['Оплатить сейчас','В долг (кредитный лимит)','В черновик'].map((title,i)=>
-   `<button class="box full left stack g6 ${i===mode?'picked':''}" data-act="pay-tab" data-v="${i}"><strong>${title}</strong><span class="muted">${['СБП, карта или баланс','Отгрузка с отсрочкой оплаты','Сохранить копию для редактирования'][i]}</span></button>`).join('')+
+  modal('Оплата заказа', ['Прикрепить чек','В долг (кредитный лимит)','В черновик'].map((title,i)=>
+   `<button class="box full left stack g6 ${i===mode?'picked':''}" data-act="pay-tab" data-v="${i}"><strong>${title}</strong><span class="muted">${['Передать подтверждение владельцу','Отгрузка с отсрочкой оплаты','Сохранить копию для редактирования'][i]}</span></button>`).join('')+
    `<div class="box spread">Заказов: ${orders.length}<h2 class="accent">${total}</h2></div>`+
-   (mode===0?`<div class="box stack g12"><b>Ваш текущий баланс · 0 ₽</b><p>Демонстрация. Переводы отключены. Не прикладывайте настоящие чеки.</p>${btn('copy-value','Скопировать сумму','Copy','',orders.reduce((t,o)=>t+totalOrder(o),0))}<label>Тестовый чек · фото или PDF<input id="demo-proof" type="file" accept="image/*,application/pdf" class="field"></label>${field('demo-note','Комментарий к оплате')}<p>Файл остаётся на устройстве. В чат уйдёт только статус.</p>${btn('demo-check','Демо · на проверку','Send','primary')}</div>`:
+   (mode===0?proofPanel():
     mode===1?'<div class="box"><b>Доступный кредитный лимит · 0 ₽</b><p>Отсрочка отключена в демоверсии.</p></div>':btn('copy-drafts','Сохранить копии в черновики','Pencil','primary'))+btn('close','Отмена'),'dialog-wide');
 }
-actions['pay-tab']=v=>demoPayment(payList,+v);
+actions['pay-tab']=v=>paymentDialog(payList,+v);
 actions['copy-value']=v=>copyText(String(v));
 actions['copy-drafts']=()=>{
   for(const [i,o] of payList.entries())db.drafts.unshift({...freshOrder(),lines:o.lines.map(({pid,size,qty})=>({pid,size,qty})),barcode:o.barcode,carrier:o.carrier,key:Date.now()+i});
   save();closeModal();render();notify('Копии в черновиках');
 };
-actions['demo-check']=()=>{
-  const f=$('#demo-proof').files[0];
-  if(!f || f.size>20*1024*1024 || !/^(image\/|application\/pdf$)/.test(f.type))return notify('Выберите тестовое фото или PDF до 20 МБ');
-  for(const o of payList){o.demoNote=$('#demo-note').value;o.status=2;reportOrder(o);addAlert('Заказ #'+o.id+' · проверка оплаты (демо)',o.id)}
-  markedOrders.clear();closeModal();render();
-};
-
 const reloadButton = () => btn('refresh', 'Обновить', 'RefreshCw', 'blank');
 const exportBtn = (k) => btn('export', 'Экспорт', 'Download', 'blank', k);
 const filtersBtn = (k) =>
@@ -3337,26 +3733,20 @@ function orderCard(id) {
   modal(
     'Заказ #' + o.id,
     `<div class="spread"><b class="accent">${orderStates[o.status]}</b><small>${ruDate(o.time)}</small></div>
-    ${o.lines.map((l) => `<div class="well spread"><span>${esc(l.title || product(l.pid)?.name)}<p>${l.size} × ${l.qty}</p></span><b class="nowrap">${money((l.unitPrice ?? product(l.pid)?.price ?? 0) * l.qty)}</b></div>`).join('')}
+    ${o.lines.map((l) => `<div class="well spread"><span>${esc(l.title || product(l.pid)?.name)}<p>${esc(l.size)} × ${l.qty}</p></span><b class="nowrap">${money((l.unitPrice ?? product(l.pid)?.price ?? 0) * l.qty)}</b></div>`).join('')}
     <div>Доставка · ${shippingLabel(o)}</div>
-    ${o.status===1?btn('single-pay','Оплатить','CreditCard','primary',o.id):''}
+    ${o.remote&&o.status===1?btn('single-pay',o.declined?'Загрузить новый чек':'Прикрепить чек','CreditCard','primary',o.id):''}
     <div>Штрихкод: ${esc(o.barcode)}<p>${esc(o.notes)}</p></div><h2>Итого: ${money(totalOrder(o))}</h2>
     ${o.sale ? `<p>Площадка: ${shop.marketplaces[o.market] || '—'} · Прибыль: ${money(profit(o))}</p>` : ''}
     ${btn('chat', 'Диалог по заказу', 'MessageSquare', '', id)}
-    ${![6, 7, 8].includes(o.status) ? btn('new-return', 'Новый возврат', 'RotateCcw', '', id) : ''}
-    ${o.status < 5 ? btn('advance', 'Демо · ' + ['', 'К подтверждению оплаты', 'В сборке', 'В доставке', 'Доставлен'][o.status], 'Check', 'primary', id) : ''}
-    ${o.status === 1 ? btn('cancel-order', 'Отменить заказ', 'X', 'red', id) : ''}
-    <p class="sm">Тестовый заказ. Смена статуса имитирует работу магазина.</p>`,
+    ${canReturn(o) ? btn('new-return', 'Новый возврат', 'RotateCcw', '', id) : ''}
+    ${o.remote && o.status === 1 ? btn('cancel-order', 'Отменить заказ', 'X', 'red', id) : ''}
+    <p class="sm">${paymentStatus(o)} ${o.remote&&o.status===1&&o.declined?'· Проверьте сумму и приложите другой чек.':''}</p>`,
   );
 }
-function updateOrder(id, status) {
-  const o = orderById(id);
-  if (!o) return;
-  o.status = status;
-  reportOrder(o);
-  addAlert('Заказ #' + id + ' · ' + orderStates[status], o.id);
-  closeModal();
-  render();
+async function updateOrder(id,status) {
+  applyOrders(await request('/api/orders/change','POST',{id:+id,status}));
+  closeModal();render();
 }
 function freshOrder(pid) {
   return {
@@ -3415,7 +3805,7 @@ function marketBox() {
       : ''
   }</section>`;
 }
-const barcodeHelp = `<div class="well helpbox stack g6 sm"><div class="row accent"><b class="grow">Инструкция: как получить штрихкод Авито</b>${tool('help-barcode', 'X', 'Закрыть подсказку')}</div><div>1. 📲 Откройте мобильное приложение <b>Авито</b>.</div><div>2. 📦 Перейдите в раздел <b>«Заказы»</b> (или чат с покупателем).</div><div>3. 🔍 Нажмите на оформленный заказ ➜ <b>«Показать штрихкод»</b> (или «Получить код для отправки»).</div><div>4. 📋 Скопируйте цифровой номер накладной (например: 805 125 217 67240) или сделайте скриншот штрихкода и нажмите кнопку <b>«Скан»</b>.</div><p>💡 В демо можно ввести любой тестовый номер.</p></div>`;
+const barcodeHelp = `<div class="well helpbox stack g6 sm"><div class="row accent"><b class="grow">Инструкция: как получить штрихкод Авито</b>${tool('help-barcode', 'X', 'Закрыть подсказку')}</div><div>1. 📲 Откройте мобильное приложение <b>Авито</b>.</div><div>2. 📦 Перейдите в раздел <b>«Заказы»</b> (или чат с покупателем).</div><div>3. 🔍 Нажмите на оформленный заказ ➜ <b>«Показать штрихкод»</b> (или «Получить код для отправки»).</div><div>4. 📋 Скопируйте цифровой номер накладной (например: 805 125 217 67240) или сделайте скриншот штрихкода и нажмите кнопку <b>«Скан»</b>.</div><p>Перед отправкой проверьте номер.</p></div>`;
 function orderForm(keep = true) {
   modal(
     'Новый заказ',
@@ -3431,9 +3821,8 @@ function orderForm(keep = true) {
   ${marketBox()}
   <section class="box"><h3 class="row">${ic('FileText')}Дополнительно</h3>
   <label class="mt16">Заметки${field('notes', 'Комментарий к заказу...', form.notes, 'maxlength="500"')}</label></section>
-  <div class="well order-note row sm"><span>⏳</span><div><b>Бронь товара на складе: 2 часа</b><p>При прямой оплате (по реквизитам) товар резервируется на складе на <b>2 часа</b>. Если в течение этого времени оплата не поступит, бронь остатка автоматически снимется (сам заказ сохранится).</p></div></div>
   <div class="well row sm help"><span>💡</span><p>При нажатии <b>«В черновик»</b> заказ будет сохранен в «Черновики». Он <b>не будет отправлен в сборку</b> на склад до тех пор, пока вы не оплатите его из списка заказов.</p></div>
-  <p class="sm">${mockNotice} Бронь и платежи отключены.</p>`,
+  <p class="sm">${mockNotice} Автоматическое списание и резерв отключены.</p>`,
     'dialog-wide order-form',
     `<h3 id="total"></h3><div class="order-actions mt12">${btn('clear-order', 'Очистить', '', 'blank slim')}${btn('save-draft', 'В черновик', '', 'blank slim')}${btn('create', 'Создать', '', 'primary slim')}</div>`,
     '',
@@ -3505,20 +3894,20 @@ async function createOrder() {
   }
   const error = validateLines(form.lines);
   if (error) return notify(error);
-  if (!form.barcode.trim()) return notify('Укажите тестовый номер отправления');
+  if (!form.barcode.trim()) return notify('Укажите номер отправления');
   if ([form.fee, form.sale, form.extra].some((x) => +x < 0))
     return notify('Суммы не могут быть отрицательными');
-  const id = 1001 + db.orders.length;
-  db.orders.unshift({ ...snapshot(form), id, time: Date.now(), status: 1 });
+  const id = await submitOrders([form]);
+
   db.drafts = db.drafts.filter((x) => x.key !== form.key);
-  reportOrder(db.orders[0]);
-  const unpaid=db.orders.filter(x=>x.status===1).length;
+
+  const unpaid=db.orders.filter(x=>x.remote&&x.status===1).length;
   db.alerts=db.alerts.filter(x=>!x.unpaid);
   if(db.prefs.new!==false)db.alerts.unshift({unpaid:true,text:'Неоплаченные заказы · '+unpaid,read:false,time:Date.now()});
   addAlert('📦 Заказ #' + id+' на сумму '+money(totalOrder(db.orders[0]))+' успешно создан', id, 'new');
   Object.assign(listState.orders, { idx: 0, q: '', from: '', to: '' });
   go('orders');
-  notify('Демо-заказ #' + id + ' сохранён на устройстве');
+  notify('Заказ #' + id + ' отправлен магазину');
 }
 for (let id of ['sale', 'fee', 'extra', 'barcode', 'promo', 'notes'])
   inputs[id] = (el) => {
@@ -3538,8 +3927,7 @@ Object.assign(actions, {
     orderForm(false);
   },
   'order-card': orderCard,
-  advance: (v) => updateOrder(v, orderById(v).status + 1),
-  'cancel-order': (v) => updateOrder(v, 8),
+  'cancel-order': guarded(v=>updateOrder(v,8)),
   'order-status': (v) => {
     listState.orders.idx = +v;
     render();
@@ -3619,14 +4007,14 @@ Object.assign(actions, {
     form = JSON.parse(JSON.stringify(db.drafts.find((x) => x.key === +v)));
     orderForm(false);
   },
-  create: createOrder,
+  create: guarded(createOrder),
   bulk() {
     modal(
       'Массовый заказ',
-      `<p>Одна строка — один тестовый заказ. Укажите ID товара, размер, количество и номер отправления через пробел.</p><textarea id="bulk" rows="6" placeholder="79 M 1 800001&#10;44 L 2 800002"></textarea>${btn('bulk-save', 'Создать демо-заказы', 'Plus', 'primary')}`,
+      `<p>Одна строка — один заказ. Укажите ID товара, размер, количество и номер отправления через пробел.</p><textarea id="bulk" rows="6" placeholder="79 M 1 800001&#10;44 L 2 800002"></textarea>${btn('bulk-save', 'Создать заказы', 'Plus', 'primary')}`,
     );
   },
-  'bulk-save'() {
+  'bulk-save':guarded(async()=>{
     const items = $('#bulk')
       .value.trim()
       .split('\n')
@@ -3641,15 +4029,12 @@ Object.assign(actions, {
     }));
     const error = validateLines(forms.flatMap((o) => o.lines));
     if (error) return notify(error);
-    for (const o of forms){
-      db.orders.unshift({ ...snapshot(o), id: 1001 + db.orders.length, status: 1, time: Date.now() });
-      reportOrder(db.orders[0]);
-    }
-    addAlert('Создано демо-заказов: ' + forms.length, 0, 'new');
+    await submitOrders(forms);
+    addAlert('Создано заказов: ' + forms.length, 0, 'new');
     closeModal();
     render();
-    notify('Заказы созданы в демо');
-  },
+    notify('Заказы отправлены');
+  }),
   export(k) {
     const list = results(k);
     exportCSV(
@@ -3742,7 +4127,7 @@ function returns() {
   );
 }
 function canReturn(o) {
-  return o.status < 6 && !db.returns.some((r) => r.id === o.id);
+  return o.remote && o.status===5 && !db.returns.some((r) => r.id === o.id);
 }
 function returnOptions(q = '') {
   const orders = db.orders.filter((o) => canReturn(o) && ('#' + o.id + ' ' + o.barcode).includes(q.trim()));
@@ -3778,7 +4163,7 @@ function returnForm(id) {
     ${btn('attach', 'Прикрепить фото дефекта / товара', 'Upload', 'full blank mt8 upload')}
   </div>
   <div class="stack g8 mt8">${btn('create-return', 'Оформить заявку на возврат', 'RotateCcw', 'primary big')}${btn('close', 'Отмена', '', 'blank big')}</div>
-  <p class="xs">${mockNotice} В демо фотографии доступны для предпросмотра до закрытия формы. Уведомления сотрудникам отключены.</p>`,
+  <p class="xs">${mockNotice} В демо фотографии доступны для предпросмотра до закрытия формы. Заявку увидит администратор.</p>`,
     'dialog-wide return-form',
   );
   if (id) changes['return-id']($('#return-id'));
@@ -3796,14 +4181,14 @@ function freePhotos() {
   for (const x of photos) URL.revokeObjectURL(x.url);
   photos = [];
 }
-function createReturn() {
+async function createReturn() {
   const o = orderById($('#return-id').value),
     until = $('#until').value;
   if (!o || !canReturn(o))
     return notify(
       db.orders.some(canReturn)
         ? 'Выберите заказ для возврата'
-        : 'Сначала создайте тестовый заказ в разделе «Заказы»',
+        : 'Для возврата нужен доставленный заказ в разделе «Заказы»',
     );
   if (!until || until < today()) return notify('Укажите актуальную дату хранения');
   const data = {
@@ -3818,13 +4203,12 @@ function createReturn() {
     time: Date.now(),
     photoCount: photos.length,
   };
-  db.returns.unshift(data);
-  o.status = 6;
-  reportOrder(o,data);
+  applyOrders(await request('/api/orders/change','POST',{...data,status:6}));
+  Object.assign(db.returns.find(x=>x.id===o.id),data);
   addAlert('Заявка на возврат · #' + o.id, o.id, 'returns');
   Object.assign(listState.returns, { idx: 0, q: '', from: '', to: '' });
   go('returns');
-  notify('Тестовый возврат сохранён');
+  notify('Возврат отправлен');
 }
 function returnCard(v) {
   const o = db.returns.find((x) => x.id === +v);
@@ -3832,7 +4216,7 @@ function returnCard(v) {
     'Возврат #' + v,
     `<b class="accent">${orderStates[5 + o.status]}</b><div>${esc(o.reason)}<p>${esc(o.notes)}</p></div>
   <div class="well stack g8"><p>Доставка: ${shippingLabel(o)}</p><p>Трек: ${esc(o.track || '—')}</p><p>Код: ${esc(o.code || '—')}</p><p>Срок хранения: ${o.until.split('-').reverse().join('.')}</p><p>Прикреплено в демо: ${o.photoCount} фото</p></div>
-  ${btn('order-card', 'Открыть заказ', 'Package', '', v)}${o.status === 1 ? btn('return-received', 'Демо · Принять на склад', 'Check', 'primary', v) : ''}`,
+  ${btn('order-card', 'Открыть заказ', 'Package', '', v)}`,
   );
 }
 for (const k of ['orders', 'returns'])
@@ -3855,7 +4239,7 @@ inputs['return-order'] = (el) => {
   );
   changes['return-id']($('#return-id'));
   if (options.length === 1)
-    $('#return-label').textContent = 'Подходящих заказов нет. Создайте тестовый заказ.';
+    $('#return-label').textContent = 'Подходящих заказов нет. Возврат доступен после доставки.';
 };
 changes['return-id'] = (el) => {
   $('#return-label').textContent = el.value ? lineNames(orderById(el.value)) : '';
@@ -3881,12 +4265,8 @@ Object.assign(actions, {
     $('#returns-list').innerHTML = returnRows();
   },
   'new-return': returnForm,
-  'create-return': createReturn,
+  'create-return': guarded(createReturn),
   'return-card': returnCard,
-  'return-received'(v) {
-    db.returns.find((x) => x.id === +v).status = 2;
-    updateOrder(v, 7);
-  },
   deadline(v) {
     $('#until').value = today(+v);
     $('#until').dispatchEvent(new Event('input', { bubbles: true }));
@@ -7003,6 +7383,15 @@ header .sun.accent {
 .order-card > button.stack{display:flex;flex-direction:column;align-items:stretch}
 @media(min-width:900px){.batch-bar{bottom:18px;display:grid;grid-template-columns:1fr auto auto;align-items:center}}
 @media(max-width:519px){.stock-row {grid-template-columns:minmax(0,1.3fr) 2.3rem minmax(0,1fr) 2.3rem 1.6rem}}
+.receipt-box {background:var(--surface);padding:1.05rem;border-radius:1.15rem;border:1px solid var(--edge)}
+.receipt-box .proof-pick {min-height:4.7rem;flex-direction:column;gap:.45rem;background:var(--tint);border:1px dashed color-mix(in srgb,var(--a) 55%,var(--edge));border-radius:1rem;font-weight:600;transition:background .15s}
+.proof-pick svg{color:color-mix(in srgb,var(--a) 78%,var(--text));width:1.4rem!important;height:1.4rem!important}
+.receipt-box .proof-pick:hover,.receipt-box .proof-pick:focus-visible {border-style:solid;background:color-mix(in srgb,var(--a) 20%,var(--surface))}
+.receipt-preview{display:flex;align-items:center;gap:.85rem;padding:.7rem;border-radius:1rem;background:var(--well);overflow-wrap:anywhere}
+.receipt-preview:empty,.receipt-box input[hidden]{display:none}
+.receipt-preview img{width:4.3rem;height:5.25rem;object-fit:contain;background:white;border-radius:.55rem}
+.receipt-box .grow{min-width:0}
+#proof-submit:disabled{opacity:.5}
 """.encode("utf-8"))
 
 
@@ -7114,9 +7503,8 @@ Object.assign(actions, {
         : 'Нет подключения к сети. Изменения хранятся на устройстве.',
     );
   },
-  refresh() {
-    render();
-    notify('Данные демо обновлены');
+  async refresh() {
+    try { await syncOrders(); render(); notify('Данные обновлены'); } catch(e){notify(e.message)}
   },
 });
 let swipe,
