@@ -3601,8 +3601,8 @@ function proofPanel(){
       ${btn('pick-proof','Фото чека','Camera','proof-pick','photo')}
       ${btn('pick-proof','PDF','FileText','proof-pick','pdf')}
     </div>
-    <p class="sm">Прикрепите чек после перевода. Его увидит владелец магазина в личном чате Telegram. Скройте лишние личные данные.</p>
-    <label>Комментарий <span class="muted">· необязательно</span>${field('receipt-note','Например, время перевода','','maxlength="300"')}</label>
+    <p class="sm">Выберите тестовое фото или PDF без личных данных. Файл придёт владельцу в Telegram.</p>
+    <label>Комментарий <span class="muted">· необязательно</span>${field('receipt-note','Заметка для магазина','','maxlength="300"')}</label>
     ${btn('send-proof','Отправить на проверку','Send','primary big full','','id="proof-submit" disabled')}
     <small class="muted">Кнопка отправляет файл. Деньги не списываются.</small>
   </section>`;
@@ -3659,9 +3659,10 @@ function orderRows(){
     <span class="spread full"><span class="muted">Оплата</span><b class="${o.paid?'green':o.status===2?'accent':'red'}">${paymentStatus(o)}</b></span>
     <span class="spread full"><span class="muted">Доставка</span><span>${shippingLabel(o)}</span></span></button>
     <div class="spread"><small>${ruDate(o.time)}</small>${btn('copy-track','ШК: '+esc(o.barcode),'Copy','sm track-code',o.id)}</div>
+    ${o.remote&&o.status===1?btn('single-pay','Оплатить','CreditCard','primary full mt12',o.id):''}
     </article>`;
   }).join('')+(chosen.length?`<div class="batch box stack g8 batch-bar"><b>Выбрано: ${chosen.length} · ${money(chosen.reduce((t,o)=>t+totalOrder(o),0))} к оплате</b>
-  ${btn('copy-ids','Копировать номера','Copy')}${btn('batch-pay','Прикрепить чек ('+chosen.length+')','CreditCard','primary')}</div>`:'');
+  ${btn('copy-ids','Копировать номера','Copy')}${btn('batch-pay','Оплатить ('+chosen.length+')','CreditCard','primary')}</div>`:'');
 }
 function selectedOrders(){return results('orders').filter(o=>o.remote&&o.status===1&&markedOrders.has(o.id))}
 actions['mark-all']=v=>{for(const o of results('orders')) if(o.remote&&o.status===1) v==='1'?markedOrders.add(o.id):markedOrders.delete(o.id);render()};
@@ -3672,16 +3673,24 @@ actions['copy-ids']=()=>copyText(selectedOrders().map(o=>o.id).join('\n'));
 actions['batch-pay']=()=>paymentDialog(selectedOrders());
 actions['single-pay']=v=>paymentDialog([orderById(v)]);
 let payList=[];
-function paymentDialog(orders, mode=0){
+function paymentDialog(orders){
   clearProof();payList=orders;
   const total=money(orders.reduce((t,o)=>t+totalOrder(o),0));
-  modal('Оплата заказа', ['Прикрепить чек','В долг (кредитный лимит)','В черновик'].map((title,i)=>
-   `<button class="box full left stack g6 ${i===mode?'picked':''}" data-act="pay-tab" data-v="${i}"><strong>${title}</strong><span class="muted">${['Передать подтверждение владельцу','Отгрузка с отсрочкой оплаты','Сохранить копию для редактирования'][i]}</span></button>`).join('')+
-   `<div class="box spread">Заказов: ${orders.length}<h2 class="accent">${total}</h2></div>`+
-   (mode===0?proofPanel():
-    mode===1?'<div class="box"><b>Доступный кредитный лимит · 0 ₽</b><p>Отсрочка отключена в демоверсии.</p></div>':btn('copy-drafts','Сохранить копии в черновики','Pencil','primary'))+btn('close','Отмена'),'dialog-wide');
+  const sum=orders.reduce((t,o)=>t+totalOrder(o),0);
+  modal('Оплата заказа',`
+   <section class="demo-bank">
+    <div class="spread"><strong>Сбербанк</strong><small>ДЕМО</small></div>
+    <div class="demo-pan">2202 0000 0000 12XX</div>
+    <div class="spread"><span>Алексей Д.</span><b>МИР</b></div>
+   </section>
+   <div class="box stack g12">
+    <div class="spread"><span>К оплате · ${orders.length} шт.</span><h2 class="accent">${total}</h2></div>
+    <p class="sm">Тестовая карта. Деньги переводить не нужно.</p>
+    ${btn('copy-sum','Скопировать сумму','Copy','full',sum)}
+   </div>`+proofPanel()+btn('copy-drafts','Сохранить копии в черновики','Pencil','full')+btn('close','Отмена'),'dialog-wide');
 }
-actions['pay-tab']=v=>paymentDialog(payList,+v);
+actions['copy-sum']=v=>copyText(String(v));
+
 actions['copy-value']=v=>copyText(String(v));
 actions['copy-drafts']=()=>{
   for(const [i,o] of payList.entries())db.drafts.unshift({...freshOrder(),lines:o.lines.map(({pid,size,qty})=>({pid,size,qty})),barcode:o.barcode,carrier:o.carrier,key:Date.now()+i});
@@ -3735,7 +3744,7 @@ function orderCard(id) {
     `<div class="spread"><b class="accent">${orderStates[o.status]}</b><small>${ruDate(o.time)}</small></div>
     ${o.lines.map((l) => `<div class="well spread"><span>${esc(l.title || product(l.pid)?.name)}<p>${esc(l.size)} × ${l.qty}</p></span><b class="nowrap">${money((l.unitPrice ?? product(l.pid)?.price ?? 0) * l.qty)}</b></div>`).join('')}
     <div>Доставка · ${shippingLabel(o)}</div>
-    ${o.remote&&o.status===1?btn('single-pay',o.declined?'Загрузить новый чек':'Прикрепить чек','CreditCard','primary',o.id):''}
+    ${o.remote&&o.status===1?btn('single-pay',o.declined?'Загрузить новый чек':'Оплатить','CreditCard','primary',o.id):''}
     <div>Штрихкод: ${esc(o.barcode)}<p>${esc(o.notes)}</p></div><h2>Итого: ${money(totalOrder(o))}</h2>
     ${o.sale ? `<p>Площадка: ${shop.marketplaces[o.market] || '—'} · Прибыль: ${money(profit(o))}</p>` : ''}
     ${btn('chat', 'Диалог по заказу', 'MessageSquare', '', id)}
@@ -7392,6 +7401,10 @@ header .sun.accent {
 .receipt-preview img{width:4.3rem;height:5.25rem;object-fit:contain;background:white;border-radius:.55rem}
 .receipt-box .grow{min-width:0}
 #proof-submit:disabled{opacity:.5}
+.demo-bank{padding:20px;border-radius:20px;color:white;background:radial-gradient(ellipse at 105% 110%,#b1da52 0%,transparent 49%),linear-gradient(125deg,#004938,#008856 75%);display:grid;gap:26px;box-shadow:inset 0 0 0 1px #ffffff25}
+.demo-bank small{color:white;letter-spacing:1px;border:1px solid #ffffff65;padding:4px 10px;border-radius:30px}
+.demo-bank strong{font-size:19px}
+.demo-pan{font:500 clamp(16px,5vw,25px)/1.2 monospace;word-spacing:.2em}
 """.encode("utf-8"))
 
 
