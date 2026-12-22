@@ -181,6 +181,10 @@ class Store:
         with self.db() as con:
             con.executescript("""
                 PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS history(uid INTEGER, tag TEXT, status INTEGER, at INTEGER,
+                    PRIMARY KEY(uid,tag,status));
+                CREATE INDEX IF NOT EXISTS event_time ON history(at);
+                CREATE TABLE IF NOT EXISTS notices(id INTEGER PRIMARY KEY AUTOINCREMENT,body TEXT);
                 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS admins(uid INTEGER PRIMARY KEY, added INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS items(
@@ -392,6 +396,79 @@ class Store:
             con.execute("UPDATE meta SET v=v+1 WHERE k='version'")
             return self.item(con.execute("SELECT * FROM items WHERE id=?", (pid,)).fetchone())
 
+    def delete(self, uid, pid, rev):
+        with self.db(write=True) as con:
+            self.require(con, uid)
+            integer(rev, "Версия", 1, 2147483647)
+            if not con.execute("DELETE FROM items WHERE id=? AND rev=?", (pid, rev)).rowcount:
+                raise Problem("Карточка изменилась или уже удалена. Обновите каталог.", 409)
+            con.execute("UPDATE meta SET v=v+1 WHERE k='version'")
+            self._event(con, uid, "delete", pid)
+        self.clean_photos()
+
+    def bind(self, uid, group):
+        with self.db(write=True) as con:
+            self.require(con, uid, owner=True)
+            con.execute("DELETE FROM notices")
+            con.execute("INSERT OR REPLACE INTO meta VALUES('group_id',?)", (group,))
+            con.execute("INSERT OR REPLACE INTO meta VALUES('group_owner',?)", (uid,))
+
+    def event(self, uid, data):
+        states = ["", "Создан", "Ожидает проверки", "В сборке", "В доставке",
+                  "Доставлен", "Заявка на возврат", "Возвращён", "Отменён"]
+        status = integer(data.get("status"), "Статус", 1, 8)
+        oid = integer(data.get("id"), "Номер", 1, 2147483647)
+        tag = text(data.get("key"), 36, True)
+        if not re.fullmatch(r"[a-f0-9-]{32,36}", tag):
+            raise Problem("Неверный код события.")
+        now = int(time.time())
+        with self.db(write=True) as con:
+            meta = dict(con.execute("SELECT k,v FROM meta"))
+            if not meta.get("group_id") or meta.get("group_owner") != self.owner:
+                return False
+            if con.execute("SELECT 1 FROM history WHERE uid=? AND tag=? AND status=?", (uid,tag,status)).fetchone():
+                return True
+            if con.execute("SELECT COUNT(*) FROM history WHERE uid=? AND at>?", (uid,now-60)).fetchone()[0] >= 40:
+                raise Problem("Слишком много событий.", 429)
+            lines = data.get("lines")
+            if not isinstance(lines,list) or not 1 <= len(lines) <= 50:
+                raise Problem("Проверьте состав заказа.")
+            info = []
+            for line in lines:
+                if not isinstance(line,dict):
+                    raise Problem("Неверная позиция.")
+                pid = integer(line.get("pid"), "Товар", 1, 2147483647)
+                qty = integer(line.get("qty"), "Количество", 1)
+                size = text(line.get("size"),16,True)
+                if not SIZE_RE.fullmatch(size):
+                    raise Problem("Неизвестный размер.")
+                row = con.execute("SELECT data FROM items WHERE id=? AND visible=1",(pid,)).fetchone()
+                name = json.loads(row[0])["name"] if row else f"#{pid}"
+                info.append(f"{name} · {size} × {qty}")
+            total = integer(data.get("total"), "Сумма", 0, 10**14)
+            carrier = text(data.get("carrier",""),32)
+            if not re.fullmatch(r"[а-яА-ЯёЁa-zA-Z0-9 .-]*",carrier):
+                raise Problem("Некорректная служба.")
+            content = (f"📦 Демо · {states[status]} · #{oid}\nTelegram ID {uid}\n"
+                       + f"{total:,} ₽ · {carrier or 'Доставка не указана'}\n".replace(",", " ")
+                       + "\n".join(info))
+            con.execute("INSERT INTO history VALUES(?,?,?,?)",(uid,tag,status,now))
+            con.execute("DELETE FROM history WHERE at<?",(now-30*86400,))
+            con.execute("INSERT INTO notices(body) VALUES(?)",(content[:3800],))
+            return True
+
+    def pending(self):
+        with self.db() as con:
+            meta = dict(con.execute("SELECT k,v FROM meta"))
+            if meta.get("group_owner") == self.owner and meta.get("group_id"):
+                row = con.execute("SELECT id,body FROM notices ORDER BY id LIMIT 1").fetchone()
+                if row:
+                    return meta["group_id"],row["id"],row["body"]
+
+    def sent(self, mid):
+        with self.db(write=True) as con:
+            con.execute("DELETE FROM notices WHERE id=?", (mid,))
+
 
 # Чаты Telegram
 class BotAPIError(Exception):
@@ -499,6 +576,15 @@ class Bot:
         sender = (cb or msg).get("from", {})
         uid = sender.get("id")
         chat = msg.get("chat", {})
+        if not cb and uid and uid == self.store.owner and not sender.get("is_bot") and not msg.get("forward_origin"):
+            command = msg.get("text", "").strip().lower()
+            if chat.get("type") in ("group","supergroup") and command in ("/bindorders", "/bindorders@" + self.store.username.lower()):
+                await self.send(chat["id"], "Сюда будут приходить события демо-заказов. Отключение в личке бота — /unbindorders.")
+                self.store.bind(uid, chat["id"])
+                return
+            if chat.get("type") == "private" and command == "/unbindorders":
+                self.store.bind(uid, 0)
+                return await self.send(uid, "Уведомления группы отключены.")
         if (
             not uid
             or sender.get("is_bot")
@@ -524,6 +610,8 @@ class Bot:
         cmd = parts[0].split("@")[0].lower() if parts and not cb else ""
         data = cb.get("data", "") if cb else ""
         role = self.store.role(uid)
+        if data.startswith("qty:") and role != "user":
+            return await self.quantities(uid, data, msg)
         if cmd.startswith("/") or cb:
             self.steps.pop(uid, None)
         if cmd == "/id":
@@ -580,6 +668,7 @@ class Bot:
             rows += [[key("➕ Добавить товар", "new")], [key("📦 Товары и остатки", "editlist:0")]]
             if role == "owner":
                 rows.append([key("👥 Администраторы", "admins")])
+                rows.append([key("🔔 Чат заказов", "grouphelp")])
             return await self.send(
                 uid,
                 "Управление магазином · FORM\n"
@@ -614,6 +703,8 @@ class Bot:
                 ("Доступ выдан" if grant == "1" else "Доступ снят") + f" · {target}",
                 [[key("Администраторы", "admins")]],
             )
+        if data == "grouphelp" and role == "owner":
+            return await self.send(uid, f"Добавьте бота в закрытую группу сотрудников и отправьте там /bindorders@{self.store.username}. В группу попадут ID покупателя, товары, сумма и статусы. Для отключения отправьте /unbindorders здесь.")
         if data == "new":
             return await self.prompt(
                 uid, "name", {}, "Введите название товара, например «Пуховик Arctic»."
@@ -627,6 +718,12 @@ class Bot:
             item = self.store.get(int(pid), uid)
             if int(rev) != item["rev"]:
                 return await self.show(uid, int(pid), True)
+            if field == "remove":
+                return await self.send(uid, f"Удалить #{pid} · {item['name']} навсегда? Вернуть карточку нельзя.",
+                    [[key("Отмена", f"edit:{pid}"),key("Удалить навсегда", f"change:erase:{pid}:{rev}")]])
+            if field == "erase":
+                self.store.delete(uid,int(pid),int(rev))
+                return await self.send(uid,"Товар удалён.",[[key("К товарам","editlist:0")]])
             if field == "visible":
                 item["visible"] = not item["visible"]
                 self.store.save(uid, item, int(pid))
@@ -699,6 +796,7 @@ class Bot:
                 [action("Бренд", "brand"), action("Категория", "category")],
                 [action("Цвет", "color"), action("Описание", "description")],
                 [action("Скрыть с витрины" if item["visible"] else "Опубликовать", "visible")],
+                [action("🗑 Удалить", "remove")],
                 [key("К товарам", "editlist:0"), key("Панель", "home")],
             ]
         else:
@@ -710,7 +808,63 @@ class Bot:
 
     async def prompt(self, uid, field, item, message):
         self.steps[uid] = {"kind": field, "item": item, "at": time.monotonic()}
+        if field == "stock":
+            step = self.steps[uid]
+            step.update(code=str(time.monotonic_ns()), stock=dict(item.get("stock") or {"S":0,"M":0,"L":0,"XL":0}))
+            return await self.quantity_menu(uid)
         await self.send(uid, message, cancel())
+
+    async def quantity_menu(self, uid, msg=None):
+        step = self.steps[uid]
+        stock = step["stock"]
+        def button(label, op):
+            return key(label, f"qty:{step['code']}:{op}")
+        rows = [[button("−", f"m{i}"),button(f"{name} · {n}", f"n{i}"),button("+",f"p{i}"),button("×", f"d{i}")]
+                for i,(name,n) in enumerate(stock.items())]
+        rows += [[button("＋ Размер","add"),button("Без размеров","one")],
+                 [button("✓ Готово","done"),key("Отмена","home")]]
+        title = f"Остатки · {sum(stock.values())} шт.\nМеняйте количество кнопками или нажмите на размер и пришлите число. × убирает размер."
+        if msg and msg.get("message_id"):
+            try:
+                return await self.api.call("editMessageText",chat_id=uid,message_id=msg["message_id"],
+                                           text=title,reply_markup={"inline_keyboard":rows})
+            except BotAPIError as e:
+                if e.code != 400:
+                    raise
+                return
+        await self.send(uid,title,rows)
+
+    async def quantities(self, uid, data, msg):
+        _, code, op = data.split(":")
+        step = self.steps.get(uid,{})
+        if step.get("code") != code or time.monotonic()-step["at"] > 1800:
+            return await self.send(uid,"Откройте свежие остатки через /admin.")
+        stock = step["stock"]
+        step.pop("input",None)
+        if op == "done":
+            if not stock:
+                raise Problem("Добавьте размер.")
+            return await self.receive(uid,", ".join(f"{k}:{v}" for k,v in stock.items()),{})
+        if op == "add":
+            step["input"] = ""
+            return await self.send(uid,"Пришлите размер, например XXL или 42.")
+        if op == "one":
+            step["stock"] = {"ONE SIZE":sum(stock.values())}
+        else:
+            i = int(op[1:])
+            if i >= len(stock):
+                return
+            k = list(stock)[i]
+            if op[0] == "n":
+                step["input"] = k
+                return await self.send(uid,f"Размер {k}. Пришлите количество одним числом.")
+            if op[0] == "d":
+                del stock[k]
+            else:
+                stock[k] = min(999999,max(0,stock[k]+(1 if op[0]=="p" else -1)))
+        if op == "one" or op.startswith("d"):
+            step["code"] = str(time.monotonic_ns())
+        return await self.quantity_menu(uid,msg)
 
     async def receive(self, uid, raw, msg):
         step = self.steps[uid]
@@ -733,6 +887,22 @@ class Bot:
             obj["cover"] = name
             obj["photos"] = [name] + obj.get("photos", [])[1:]
         elif field == "stock":
+            if "input" in step:
+                k = step["input"]
+                if not k:
+                    name = raw.strip().upper()
+                    if not re.fullmatch(r"[A-ZА-ЯЁ0-9][A-ZА-ЯЁ0-9. /_+-]{0,15}",name) or len(step["stock"])>=30:
+                        raise Problem("Проверьте размер. Максимум 30 размеров.")
+                    if name in step["stock"]:
+                        raise Problem("Такой размер уже есть.")
+                    step["stock"][name] = 0
+                else:
+                    if not re.fullmatch(r"[0-9]{1,6}",raw):
+                        raise Problem("Введите число от 0 до 999999.")
+                    step["stock"][k] = int(raw)
+                step.pop("input")
+                step["code"] = str(time.monotonic_ns())
+                return await self.quantity_menu(uid)
             obj[field] = parse_stock(raw)
         elif field == "price":
             amount = raw.replace(" ", "").replace("₽", "")
@@ -835,7 +1005,25 @@ class Bot:
 
 async def poll_telegram(store, url, token):
     async with ClientSession(timeout=ClientTimeout(total=48, connect=12)) as session:
-        await Bot(store, url, API(token, session)).poll()
+        bot = Bot(store, url, API(token, session))
+        async def deliver():
+            while True:
+                await asyncio.sleep(3.2)
+                try:
+                    pending = store.pending()
+                    if pending:
+                        group, mid, content = pending
+                        await bot.api.call("sendMessage", chat_id=group, text=content, disable_web_page_preview=True)
+                        store.sent(mid)
+                except Exception as err:
+                    print("Не удалось доставить уведомление",type(err).__name__,flush=True)
+                    await asyncio.sleep(max(15,getattr(err,"retry",0)))
+        task = asyncio.create_task(deliver())
+        try:
+            await bot.poll()
+        finally:
+            task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
 
 
 # Mini App и сервер
@@ -939,6 +1127,17 @@ def create_app(store, token):
         pid = request.match_info.get("pid")
         item = store.save(uid, await payload(request), int(pid) if pid else None)
         return web.json_response(item, status=200 if pid else 201)
+
+    @routes.delete(r"/api/admin/items/{pid:\d{1,10}}")
+    async def delete_item(request):
+        uid = verify(request)["id"]
+        store.delete(uid, int(request.match_info["pid"]), (await payload(request)).get("rev"))
+        return web.json_response({"ok": True})
+
+    @routes.post("/api/order-event")
+    async def order_event(request):
+        uid = verify(request)["id"]
+        return web.json_response({"queued": store.event(uid, await payload(request))})
 
     @routes.post("/api/admin/photos")
     async def upload(request):
@@ -1649,7 +1848,7 @@ function adminPage() {
 }
 function accessPanel() {
   return `<section class="panel stack"><h2 class="row">${ic('ShieldCheck', 20, 'accent')}Администраторы</h2>
-  <p>Сотрудник сможет добавлять, редактировать и скрывать товары. Только владелец управляет доступами.</p>
+  <p>Сотрудник сможет добавлять, редактировать скрывать и удалять товары. Только владелец управляет доступами.</p>
   <label>Telegram ID сотрудника${field('grant-id', 'Числовой ID из /id', '', 'inputmode="numeric" maxlength="16"')}</label>
   ${btn('grant', 'Выдать доступ', 'Plus', 'primary')}
   <div class="well spread"><b>Вы · ${me.id}</b><span class="green sm">Владелец</span></div>
@@ -1671,6 +1870,7 @@ function adminList() {
       .map(([s, n]) => `<span class="stock-pill ${n ? '' : 'gone'}">${esc(s)} · ${n}</span>`)
       .join('')}</div>
     <div class="row g6">${btn('edit-product', 'Изменить', 'Pencil', 'sm grow', p.id)}${btn('edit-stock', 'Остатки', 'Boxes', 'sm grow', p.id)}${tool('toggle-item', p.visible ? 'EyeOff' : 'Eye', p.visible ? 'Скрыть' : 'Опубликовать', p.id, 16, 'btn sm')}</div>
+    ${btn('remove-product','Удалить','Trash2','sm red full',p.id)}
   </article>`,
       )
       .join('') ||
@@ -1690,7 +1890,8 @@ function stockPanel(p) {
   <div class="stack g8" id="size-rows">${Object.entries(p?.stock || { S: 0, M: 0, L: 0, XL: 0 })
     .map(([s, n]) => stockLine(s, n))
     .join('')}</div>
-  <div class="pair">${btn('add-size', 'Размер', 'Plus', 'sm')}${btn('one-size', 'Без размеров', '', 'sm')}</div>
+  <div class="row wrap g6">${['XS','S','M','L','XL','XXL','3XL'].map(x=>btn('quick-size',x,'','sm',x)).join('')}</div>
+  <div class="pair">${btn('add-size' , 'Размер', 'Plus', 'sm')}${btn('one-size', 'Без размеров', '', 'sm')}</div>
   <p class="xs">Ноль оставит размер в карточке и закроет его для заказа.</p></section>`;
 }
 function stockTotal() {
@@ -1849,6 +2050,27 @@ function confirmGrant(uid, grant) {
 }
 Object.assign(actions, {
   retry: boot,
+  'quick-size'(v){
+    const row = $$('.stock-row').find(r=>$('input',r).value.trim().toUpperCase()===v);
+    if(row) return $('input[type=number]',row).select();
+    if ($$('.stock-row').length >= 30) return notify('Не более 30 размеров');
+    $('#size-rows').insertAdjacentHTML('beforeend', stockLine(v,1));
+    stockTotal();
+  },
+  'remove-product'(id){
+    const p = adminItem(id);
+    modal('Удалить товар?',`<h3>#${id} · ${esc(p.name)}</h3><p>Карточка исчезнет из каталога и скрытых товаров. Отменить удаление нельзя.</p>
+    <div class="pair">${btn('close','Отмена')}${btn('erase-product','Удалить','Trash2','danger',id+','+p.rev)}</div>`);
+  },
+  async 'erase-product'(value,b){
+    const [id,rev] = value.split(',');
+    b.disabled=true;
+    try {
+      await request('/api/admin/items/'+id,'DELETE',{rev:Number(rev)});
+      closeModal();
+      await reloadItems('Товар удалён');
+    } catch(e){ notify(e.message); b.disabled=false; }
+  },
   'open-admin': openAdmin,
   'adm-tab'(n) {
     aTab = +n;
@@ -2925,7 +3147,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   'Возвращен на склад',
   'Отменён',
 ];
-const mockNotice = 'Демоверсия. Используйте вымышленные данные. Записи сохраняются только в этом браузере.';
+const mockNotice = 'Демоверсия. Используйте вымышленные данные. Заказы хранятся на устройстве. В подключённый чат магазина передаются Telegram ID, состав, сумма, служба и статус.';
 const listState = { orders: { q: '', idx: 0 }, returns: { q: '', idx: 0, limit: 50, sort: 0 } };
 const today = (offset = 0, t = Date.now()) =>
   new Date(t + db.zone * 3600000 + offset * 86400000).toISOString().slice(0, 10);
@@ -2960,17 +3182,115 @@ function results(tab) {
   );
   return isOrder || s.sort ? data : data.sort((a, b) => a.until.localeCompare(b.until));
 }
-function orderRows() {
-  const orders = results('orders');
-  return orders.length
-    ? orders
-        .map(
-          (o) =>
-            `<button class="order-card" data-act="order-card" data-v="${o.id}"><span class="spread"><b>#${o.id} · ${orderStates[o.status]}</b><span class="muted xs">${ruDate(o.time)}</span></span><span class="sm">${esc(lineNames(o))}</span><span class="spread"><small>${esc(o.barcode)}</small><b class="accent">${money(totalOrder(o))}</b></span></button>`,
-        )
-        .join('')
-    : empty('ShoppingCart', 'Заказов нет');
+const carriers = ['СДЭК','Яндекс Доставка','Почта России','EMS','Международная почта','Ozon','Boxberry','BXB','5Post','DPD','Авито','Другой'];
+function detectShipping(raw){
+  const v=String(raw||'').trim().toUpperCase().replace(/\s/g,'').replace(/[–—‑]/g,'-');
+  const code=v.replace(/-/g,'');
+  for(const [prefix,name] of Object.entries({CDEK:'СДЭК',СДЭК:'СДЭК',SDEK:'СДЭК',BOXBERRY:'Boxberry',BXB:'BXB',DPD:'DPD',OZON:'Ozon','5POST':'5Post',EMS:'EMS',AVITO:'Авито'}))
+    if(code.startsWith(prefix)&&/^\d{6,20}$/.test(code.slice(prefix.length))) return [name,'Авто'];
+  if(/^LO\d{9}$/.test(code))return ['Яндекс Доставка','Авто'];
+  if(/^[A-Z]{2}\d{9}[A-Z]{2}$/.test(code)){
+    const check=11-[8,6,4,2,3,5,9,7].reduce((n,w,i)=>n+w*Number(code[i+2]),0)%11;
+    const valid=(check===10?0:check===11?5:check)===+code[10];
+    return [code.startsWith('E')?'EMS':code.endsWith('RU')?'Почта России':'Международная почта', valid?'Авто':'Проверьте номер'];
+  }
+  if(/^\d{8,10}-\d{4}-\d+$/.test(v))return ['Ozon','Вероятно'];
+  if(/^000\d{15}$/.test(code))return ['BXB','Вероятно'];
+  if(/^\d{14}$/.test(code)){
+    const sum=[...code].reduce((n,x,i)=>n+(i%2?1:3)*Number(x),0);
+    return ['Почта России',sum%10?'Возможно, DPD':'Вероятно'];
+  }
+  if(/^83\d{9}$/.test(code)||/^16\d{8}$/.test(code))return ['СДЭК','Авто по формату'];
+  if(/^\d{10}$/.test(code))return ['СДЭК','Вероятно'];
+  if(/^AV\d+$/.test(code))return ['Авито','Номер площадки'];
+  return ['', v?'Уточните службу':'Введите трек-номер'];
 }
+function shipping(o){
+  return o.carrier ? [o.carrier,'Вручную'] : detectShipping(o.track || o.barcode);
+}
+function shippingLabel(o){
+  const [name,mode]=shipping(o);
+  return `<span class="delivery-tag">${esc(name||'Не определена')}</span> <small class="muted">${esc(mode)}</small>`;
+}
+function carrierPicker(value, manual='', ret=false){
+  const id=ret?'return-provider':'provider';
+  return `<div class="stack g8 mt10"><div id="${id}-hint" aria-live="polite">${shippingLabel({barcode:value,carrier:manual})}</div>
+    ${select(id,[['','Определить автоматически'],...carriers],manual,'aria-label="Служба доставки"')}
+    <small class="muted">Подсказка по формату. Если служба другая, выберите её вручную.</small></div>`;
+}
+function refreshProvider(ret=false){
+  const id=ret?'return-provider':'provider', input=$(ret?'#track-input':'#barcode');
+  if(!input||!$('#'+id)) return;
+  const carrier=$('#'+id).value;
+  if(!ret) form.carrier=carrier;
+  $('#'+id+'-hint').innerHTML=shippingLabel({barcode:input.value,carrier});
+}
+changes.provider=()=>refreshProvider();
+changes['return-provider']=()=>refreshProvider(true);
+inputs['track-input']=()=>refreshProvider(true);
+function reportOrder(o,ret=null){
+  if(!tg?.initData || !me.id) return;
+  o.eventKey ||= crypto.randomUUID();
+  const body={id:o.id,key:o.eventKey,status:o.status,total:totalOrder(o),carrier:shipping(ret?.track?ret:o)[0],
+    lines:o.lines.map(({pid,size,qty})=>({pid,size,qty}))};
+  request('/api/order-event','POST',body).catch(()=>notify('Заказ на устройстве. Уведомление магазину не отправлено.'));
+}
+const markedOrders=new Set();
+function orderRows(){
+  const orders=results('orders');
+  if(!orders.length) return empty('ShoppingCart','Заказов нет');
+  const eligible=orders.filter(o=>o.status===1), chosen=eligible.filter(o=>markedOrders.has(o.id));
+  const all=chosen.length===eligible.length;
+  const toolbar=eligible.length?`<div class="box spread batch">
+    ${btn('mark-all',all?'Снять выбор':'Выбрать все ('+eligible.length+')',all?'Check':'','sm flat',all?'0':'1')}
+    ${chosen.length?`<b class="accent">Выбрано: ${chosen.length}</b>`:''}</div>`:'';
+  return toolbar+orders.map(o=>{
+    const yes=chosen.includes(o);
+    return `<article class="order-card stack g12 ${yes?'picked':''}">
+    <div class="spread">${o.status===1?`<button class="pick-box" role="checkbox" aria-label="Выбрать заказ ${o.id}" aria-checked="${yes}" data-act="mark-order" data-v="${o.id}">${yes?ic('Check'):''}</button>`:''}
+    ${btn('copy-id','#'+o.id,'Copy','sm',o.id)}
+    <small class="status-tag">${o.status===1?'Ожидает выкупа (не собирается)':orderStates[o.status]}</small></div>
+    <button class="stack g12 full left" data-act="order-card" data-v="${o.id}">
+    <span class="spread full"><span class="muted">Сумма</span><strong>${money(totalOrder(o))}</strong></span>
+    ${o.lines.map(l=>`<span class="row full">${product(l.pid)?`<img width="40" height="40" style="border-radius:8px;object-fit:cover" alt="" src="${esc(cover(product(l.pid)))}">`:''}<span class="grow ellipsis">${esc(l.title||product(l.pid)?.name||'Товар')}</span><small>${esc(l.size)} × ${l.qty}</small></span>`).join('')}
+    <span class="spread full"><span class="muted">Оплата</span><b class="red">Не оплачен</b></span>
+    <span class="spread full"><span class="muted">Доставка</span><span>${shippingLabel(o)}</span></span></button>
+    <div class="spread"><small>${ruDate(o.time)}</small>${btn('copy-track','ШК: '+esc(o.barcode),'Copy','sm track-code',o.id)}</div>
+    </article>`;
+  }).join('')+(chosen.length?`<div class="batch box stack g8 batch-bar"><b>Выбрано: ${chosen.length} · ${money(chosen.reduce((t,o)=>t+totalOrder(o),0))} к оплате</b>
+  ${btn('copy-ids','Копировать номера','Copy')}${btn('batch-pay','Оплатить ('+chosen.length+')','CreditCard','primary')}</div>`:'');
+}
+function selectedOrders(){return results('orders').filter(o=>o.status===1&&markedOrders.has(o.id))}
+actions['mark-all']=v=>{for(const o of results('orders')) if(o.status===1) v==='1'?markedOrders.add(o.id):markedOrders.delete(o.id);render()};
+actions['mark-order']=v=>{markedOrders.has(+v)?markedOrders.delete(+v):markedOrders.add(+v);render()};
+actions['copy-track']=v=>copyText(orderById(v).barcode);
+actions['copy-id']=v=>copyText(String(v));
+actions['copy-ids']=()=>copyText(selectedOrders().map(o=>o.id).join('\n'));
+actions['batch-pay']=()=>demoPayment(selectedOrders());
+actions['single-pay']=v=>demoPayment([orderById(v)]);
+let payList=[];
+function demoPayment(orders, mode=0){
+  payList=orders;
+  const total=money(orders.reduce((t,o)=>t+totalOrder(o),0));
+  modal('Оплата заказа', ['Оплатить сейчас','В долг (кредитный лимит)','В черновик'].map((title,i)=>
+   `<button class="box full left stack g6 ${i===mode?'picked':''}" data-act="pay-tab" data-v="${i}"><strong>${title}</strong><span class="muted">${['СБП, карта или баланс','Отгрузка с отсрочкой оплаты','Сохранить копию для редактирования'][i]}</span></button>`).join('')+
+   `<div class="box spread">Заказов: ${orders.length}<h2 class="accent">${total}</h2></div>`+
+   (mode===0?`<div class="box stack g12"><b>Ваш текущий баланс · 0 ₽</b><p>Демонстрация. Переводы отключены. Не прикладывайте настоящие чеки.</p>${btn('copy-value','Скопировать сумму','Copy','',orders.reduce((t,o)=>t+totalOrder(o),0))}<label>Тестовый чек · фото или PDF<input id="demo-proof" type="file" accept="image/*,application/pdf" class="field"></label>${field('demo-note','Комментарий к оплате')}<p>Файл остаётся на устройстве. В чат уйдёт только статус.</p>${btn('demo-check','Демо · на проверку','Send','primary')}</div>`:
+    mode===1?'<div class="box"><b>Доступный кредитный лимит · 0 ₽</b><p>Отсрочка отключена в демоверсии.</p></div>':btn('copy-drafts','Сохранить копии в черновики','Pencil','primary'))+btn('close','Отмена'),'dialog-wide');
+}
+actions['pay-tab']=v=>demoPayment(payList,+v);
+actions['copy-value']=v=>copyText(String(v));
+actions['copy-drafts']=()=>{
+  for(const [i,o] of payList.entries())db.drafts.unshift({...freshOrder(),lines:o.lines.map(({pid,size,qty})=>({pid,size,qty})),barcode:o.barcode,carrier:o.carrier,key:Date.now()+i});
+  save();closeModal();render();notify('Копии в черновиках');
+};
+actions['demo-check']=()=>{
+  const f=$('#demo-proof').files[0];
+  if(!f || f.size>20*1024*1024 || !/^(image\/|application\/pdf$)/.test(f.type))return notify('Выберите тестовое фото или PDF до 20 МБ');
+  for(const o of payList){o.demoNote=$('#demo-note').value;o.status=2;reportOrder(o);addAlert('Заказ #'+o.id+' · проверка оплаты (демо)',o.id)}
+  markedOrders.clear();closeModal();render();
+};
+
 const reloadButton = () => btn('refresh', 'Обновить', 'RefreshCw', 'blank');
 const exportBtn = (k) => btn('export', 'Экспорт', 'Download', 'blank', k);
 const filtersBtn = (k) =>
@@ -3018,6 +3338,8 @@ function orderCard(id) {
     'Заказ #' + o.id,
     `<div class="spread"><b class="accent">${orderStates[o.status]}</b><small>${ruDate(o.time)}</small></div>
     ${o.lines.map((l) => `<div class="well spread"><span>${esc(l.title || product(l.pid)?.name)}<p>${l.size} × ${l.qty}</p></span><b class="nowrap">${money((l.unitPrice ?? product(l.pid)?.price ?? 0) * l.qty)}</b></div>`).join('')}
+    <div>Доставка · ${shippingLabel(o)}</div>
+    ${o.status===1?btn('single-pay','Оплатить','CreditCard','primary',o.id):''}
     <div>Штрихкод: ${esc(o.barcode)}<p>${esc(o.notes)}</p></div><h2>Итого: ${money(totalOrder(o))}</h2>
     ${o.sale ? `<p>Площадка: ${shop.marketplaces[o.market] || '—'} · Прибыль: ${money(profit(o))}</p>` : ''}
     ${btn('chat', 'Диалог по заказу', 'MessageSquare', '', id)}
@@ -3031,6 +3353,7 @@ function updateOrder(id, status) {
   const o = orderById(id);
   if (!o) return;
   o.status = status;
+  reportOrder(o);
   addAlert('Заказ #' + id + ' · ' + orderStates[status], o.id);
   closeModal();
   render();
@@ -3102,7 +3425,7 @@ function orderForm(keep = true) {
   <section class="box stack g12"><h3 class="row">${ic('Truck')}Логистика</h3>
   <div class="spread"><p>Штрихкод (номер отправления) <span class="red">*</span></p>${btn('help-barcode', 'Где взять на Авито?', 'CircleHelp', 'sm selected help-toggle')}</div>
   ${form.help ? barcodeHelp : ''}
-  <div class="row">${field('barcode', '80512521767240', form.barcode, 'aria-label="Штрихкод" maxlength="80"')}${btn('scan', 'Скан', 'ScanLine', 'blank scan', 'barcode')}</div>
+  <div class="row">${field('barcode', '80512521767240', form.barcode, 'aria-label="Штрихкод" maxlength="80"')}${btn('scan', 'Скан', 'ScanLine', 'blank scan', 'barcode')}</div>${carrierPicker(form.barcode,form.carrier)}
   </section>
   <section class="box"><h3 class="row">${ic('Tag')}Промокод</h3><div class="row mt10">${field('promo', 'НАПРИМЕР, ЛЕТО20', form.promo, 'maxlength="32" aria-label="Промокод"')}${btn('promo', form.discount ? 'Отменить' : 'Применить', '', 'blank')}</div>${form.discount ? '<p class="green sm mt8">Скидка ' + (form.discountPercent ?? shop.demoDiscount.percent) + '%</p>' : ''}</section>
   ${marketBox()}
@@ -3188,7 +3511,11 @@ async function createOrder() {
   const id = 1001 + db.orders.length;
   db.orders.unshift({ ...snapshot(form), id, time: Date.now(), status: 1 });
   db.drafts = db.drafts.filter((x) => x.key !== form.key);
-  addAlert('Новый заказ #' + id, id, 'new');
+  reportOrder(db.orders[0]);
+  const unpaid=db.orders.filter(x=>x.status===1).length;
+  db.alerts=db.alerts.filter(x=>!x.unpaid);
+  if(db.prefs.new!==false)db.alerts.unshift({unpaid:true,text:'Неоплаченные заказы · '+unpaid,read:false,time:Date.now()});
+  addAlert('📦 Заказ #' + id+' на сумму '+money(totalOrder(db.orders[0]))+' успешно создан', id, 'new');
   Object.assign(listState.orders, { idx: 0, q: '', from: '', to: '' });
   go('orders');
   notify('Демо-заказ #' + id + ' сохранён на устройстве');
@@ -3196,6 +3523,7 @@ async function createOrder() {
 for (let id of ['sale', 'fee', 'extra', 'barcode', 'promo', 'notes'])
   inputs[id] = (el) => {
     form[id] = el.value;
+    if(id==='barcode') refreshProvider();
     if (id === 'promo' && form.discount) {
       form.discount = false;
       el.nextElementSibling.textContent = 'Применить';
@@ -3313,8 +3641,10 @@ Object.assign(actions, {
     }));
     const error = validateLines(forms.flatMap((o) => o.lines));
     if (error) return notify(error);
-    for (const o of forms)
+    for (const o of forms){
       db.orders.unshift({ ...snapshot(o), id: 1001 + db.orders.length, status: 1, time: Date.now() });
+      reportOrder(db.orders[0]);
+    }
     addAlert('Создано демо-заказов: ' + forms.length, 0, 'new');
     closeModal();
     render();
@@ -3435,7 +3765,7 @@ function returnForm(id) {
   <div class="stack g8"><label><b>2. Причина возврата <span class="red">*</span></b>${select('reason', reasons, reasons[0])}</label>
   <label><b class="row sm">${ic('Pencil', 13)}Комментарий к возврату (опционально)</b>
   <textarea id="r-notes" maxlength="800" placeholder="Опишите причину возврата, дефекты или детали для склада..."></textarea></label></div>
-  <div><b class="muted">Новый трек-номер возврата (если выдан ТК)</b><div class="row">${field('track-input', 'Например: 1234567890 или CDEK-...', '', 'maxlength="80" aria-label="Трек-номер"')}${btn('scan', '', 'Camera', 'blank', 'track-input', 'aria-label="Сканировать"')}</div>
+  <div><b class="muted">Новый трек-номер возврата (если выдан ТК)</b><div class="row">${field('track-input', 'Например: 1234567890 или CDEK-...', '', 'maxlength="80" aria-label="Трек-номер"')}${btn('scan', '', 'Camera', 'blank', 'track-input', 'aria-label="Сканировать"')}</div>${carrierPicker('', '', true)}
   <div class="dim xs mt4">Если ТК не выдала новый трек — оставьте пустым</div></div>
   <div><b class="muted">Код возврата (при наличии)</b><p class="dim xs">Код для получения возврата на пункте выдачи.</p><div class="mt4">${field('rcode', 'Например: 1234567890', '', 'maxlength="80" aria-label="Код возврата"')}</div></div>
   <div><b class="muted">До какого числа хранится возврат в ТК <span class="red">*</span></b>
@@ -3483,12 +3813,14 @@ function createReturn() {
     notes: $('#r-notes').value,
     code: $('#rcode').value,
     track: $('#track-input').value,
+    carrier: $('#return-provider').value,
     until,
     time: Date.now(),
     photoCount: photos.length,
   };
   db.returns.unshift(data);
   o.status = 6;
+  reportOrder(o,data);
   addAlert('Заявка на возврат · #' + o.id, o.id, 'returns');
   Object.assign(listState.returns, { idx: 0, q: '', from: '', to: '' });
   go('returns');
@@ -3499,7 +3831,7 @@ function returnCard(v) {
   modal(
     'Возврат #' + v,
     `<b class="accent">${orderStates[5 + o.status]}</b><div>${esc(o.reason)}<p>${esc(o.notes)}</p></div>
-  <div class="well stack g8"><p>Трек: ${esc(o.track || '—')}</p><p>Код: ${esc(o.code || '—')}</p><p>Срок хранения: ${o.until.split('-').reverse().join('.')}</p><p>Прикреплено в демо: ${o.photoCount} фото</p></div>
+  <div class="well stack g8"><p>Доставка: ${shippingLabel(o)}</p><p>Трек: ${esc(o.track || '—')}</p><p>Код: ${esc(o.code || '—')}</p><p>Срок хранения: ${o.until.split('-').reverse().join('.')}</p><p>Прикреплено в демо: ${o.photoCount} фото</p></div>
   ${btn('order-card', 'Открыть заказ', 'Package', '', v)}${o.status === 1 ? btn('return-received', 'Демо · Принять на склад', 'Check', 'primary', v) : ''}`,
   );
 }
@@ -3636,7 +3968,7 @@ function details() {
       : btn('new-order', 'Оформить заказ', 'ShoppingCart', 'primary full to-order', p.id);
   return (
     `<div class="row crumbs g8 dim"><button data-act="catalog-back">Каталог</button>${ic('ChevronRight', 12)}<button data-act="category">${esc(p.category)}</button>${ic('ChevronRight', 12)}<span class="ellipsis grow">${esc(p.name)}</span></div>
-  <div class="detail-title"><h1 class="accent">[#${p.id}]</h1><h1 class="mt8">${esc(p.name)}</h1></div>
+  <div class="detail-layout"><div class="detail-title"><h1 class="accent">[#${p.id}]</h1><h1 class="mt8">${esc(p.name)}</h1></div>
   <div class="pair"><div class="dropdown">${btn('share', 'Поделиться ' + ic('ChevronDown', 13), 'Share', 'sm full')}</div>${btn('like', liked ? 'В избранном' : 'В избранное', 'Heart', 'sm ' + (liked ? 'liked' : ''), p.id)}</div>
   <div class="mt10">${orderButton}</div>
   <div id="gallery" class="mt24">${detailMain(p)}</div>
@@ -3655,7 +3987,7 @@ function details() {
       .join('')}</div>
     <div class="mt16">${orderButton}</div>
   </section>
-  <button class="pill on full desc-link" data-act="description">Описание</button>
+  </div><button class="pill on full desc-link" data-act="description">Описание</button>
   <section id="desc" class="panel mt20"><div class="spread"><h2>Описание товара</h2>${btn('copy', 'Скопировать описание', 'Copy', 'sm blank', 'desc')}</div>
     <div class="spec mt12">${esc(description(p))}</div><hr>
     <div class="row wrap g16">${[
@@ -6613,6 +6945,64 @@ header .sun.accent {
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
+
+/* Интерфейс зависит от ширины окна, включая Telegram Desktop. */
+@media (min-width: 520px) {
+  :root { font-size:16px; --shell: 1440px }
+  .catalog-grid, #admin-list, #orders-list { display:grid; gap:16px; grid-template-columns:repeat(auto-fill,minmax(218px,1fr)); align-items:start }
+  #admin-list,#orders-list {grid-template-columns:repeat(auto-fill,minmax(min(320px,100%),1fr))}
+  main,main.inset {padding:24px 24px 132px; margin:auto; max-width:790px}
+  main[data-page=catalog],main[data-page=admin],main[data-page=orders]{max-width:none}
+  dialog:not(.viewer) {width:min(92vw,490px); margin:auto; border-radius:20px; max-height:92dvh}
+  dialog.dialog-wide {width:min(94vw,740px);height:auto}
+  .dialog-wide .modal-head{height:68px}
+  .dialog-wide .modal-head:before{display:none}
+  nav {justify-content:safe center}
+  #track{display:none}
+  .product img {object-fit:contain}
+  button:focus-visible {outline:2px solid var(--a);outline-offset:2px}
+  main:has(#gallery){max-width:660px}
+}
+@media(min-width:900px){
+  #shell {display:grid; grid-template-columns:210px minmax(0,1fr);grid-template-rows:68px 1fr}
+  header {grid-column:1/-1;height:68px;padding:0 28px;z-index:15}
+  .brand {font-size:1.16rem}
+  .brand img{width:28px;height:28px}
+  main,main.inset{grid-column:2;grid-row:2;width:100%;min-width:0;margin:0 auto;padding:28px 30px 64px;min-height:calc(100dvh - 68px)}
+  nav{grid-column:1;grid-row:2;position:sticky;top:68px;left:auto;bottom:auto;transform:none;width:100%;height:calc(100dvh - 68px);overflow:auto;flex-direction:column;justify-content:flex-start;padding:22px 14px;gap:4px;border:0;border-right:1px solid var(--edge);background:var(--top)}
+  nav button{width:100%;flex:0 0 46px;flex-direction:row;justify-content:flex-start;padding:0 14px;gap:12px;font-size:14px;color:var(--muted);border-radius:12px}
+  nav button.current,nav button:hover{background:var(--tint);color:var(--text)}
+  nav button.current svg{color:var(--a)}
+  nav button:after,nav button.current:before{display:none}
+  nav button em{position:static;margin-left:auto}
+  .catalog-grid{grid-template-columns:repeat(auto-fill,minmax(200px,1fr))}
+  .catalog-search{display:inline-block;width:58%;vertical-align:middle}
+  .catalog-search+.pair{display:inline-grid;width:40%;margin:0 0 0 calc(2% - 5px);vertical-align:middle}
+  .catalog-search+.pair button{height:44px}
+  main:has(#gallery){max-width:1100px}
+  .detail-layout{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(310px,1fr);column-gap:24px;align-items:start;grid-template-rows:auto auto 1fr}
+  .detail-layout>*{min-width:0;grid-column:2}
+  .detail-layout #gallery{grid-column:1;grid-row:1/4}
+  .detail-layout #gallery+.pair{grid-column:1;grid-row:4}
+  .detail-layout .detail-title+.pair+.mt10{display:none}
+  .detail-layout .deal{grid-row:3}
+  .order-tools{grid-template-columns:repeat(4,minmax(0,1fr))}
+}
+@media(min-width:1120px){
+  .catalog-grid{grid-template-columns:repeat(4,minmax(0,1fr));gap:20px}
+  #admin-list{grid-template-columns:repeat(auto-fill,minmax(332px,1fr))}
+}
+.delivery-tag,.status-tag {font-weight:600;background:color-mix(in srgb,var(--green) 12%,transparent);color:var(--green);border-radius:8px;display:inline-block;padding:4px 8px;font-size:.75rem}
+.status-tag{max-width:56%;color:var(--yellow);background:color-mix(in srgb,var(--yellow) 11%,transparent);text-align:center;line-height:1.3}
+.batch {grid-column:1/-1}
+.pick-box {width:23px;height:23px;border:2px solid var(--dim);border-radius:7px;flex-shrink:0}
+.pick-box[aria-checked=true]{background:var(--a);color:white;border-color:var(--a)}
+.picked {outline:2px solid var(--a);background:var(--tint)}
+.batch-bar{position:sticky;bottom:calc(5rem + var(--bottom));background:var(--surface);z-index:5;box-shadow:0 6px 26px #0003;border:1px solid var(--a)}
+.track-code {max-width:68%;white-space:normal;overflow-wrap:anywhere}
+.order-card > button.stack{display:flex;flex-direction:column;align-items:stretch}
+@media(min-width:900px){.batch-bar{bottom:18px;display:grid;grid-template-columns:1fr auto auto;align-items:center}}
+@media(max-width:519px){.stock-row {grid-template-columns:minmax(0,1.3fr) 2.3rem minmax(0,1fr) 2.3rem 1.6rem}}
 """.encode("utf-8"))
 
 
@@ -6670,6 +7060,7 @@ function syncBack() {
 function render(center = false) {
   header();
   main.className = ['alerts', 'returns'].includes(state.tab) ? 'inset' : '';
+  main.dataset.page = state.tab;
   main.innerHTML = pages[state.tab]();
   navigation(center);
   syncBack();
